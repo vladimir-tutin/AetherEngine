@@ -1,0 +1,28 @@
+name: FlexUI SDK symbol check
+
+# Which runtime symbols a build made with the newest Xcode requires that older OS SDKs do not
+# export. Diagnoses a launch-time dyld abort on a device whose OS is older than the build SDK.
+
+on:
+  push:
+    branches:
+      - 'flexui/**'
+    paths:
+      - 'flexui-ci/**'
+      - '.github/workflows/flexui-sdk-symbols.yml'
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [xcode-27, macos-26, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installed Xcodes
+        run: ls -d /Applications/Xcode*.app
+      - name: Check required symbols against every installed SDK
+        run: python3 flexui-ci/check-sdk-symbols.py
