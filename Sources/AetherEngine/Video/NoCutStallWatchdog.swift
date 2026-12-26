@@ -80,6 +80,8 @@ final class NoCutStallWatchdog: @unchecked Sendable {
     private var holdRearmedAt: Date?
     private var consecutiveHolds = 0
     private var reading = true
+    private var replayChecking = false
+    private var replayLastPacketAt: Date?
     private var exitLatched = false
 
     private var packetsRead = 0
@@ -93,8 +95,41 @@ final class NoCutStallWatchdog: @unchecked Sendable {
     private var firstVideoPts: Int64 = Int64.min
     private var lastVideoPts: Int64 = Int64.min
 
-    init(videoTimeBaseSeconds: Double) {
+    /// The exit's abort and the pump's retirement meet under their own lock, not `lock`: the abort
+    /// closes the demuxer, and the pump's `note…` calls must not queue behind that.
+    private let exitGate = NSLock()
+    private var retired = false
+
+    /// `HLSSegmentProducer.liveSourceStarvationTimeoutSeconds` unless a test lifted it.
+    private let starvationTimeoutSeconds: TimeInterval
+
+    init(videoTimeBaseSeconds: Double,
+         starvationTimeoutSeconds: TimeInterval = HLSSegmentProducer.liveSourceStarvationTimeoutSeconds) {
+        self.starvationTimeoutSeconds = starvationTimeoutSeconds
         self.videoTimeBaseSeconds = videoTimeBaseSeconds
+    }
+
+    // MARK: - Exit gate
+
+    /// The pump calls this on its way out, before it reports its exit. Returns only once an abort
+    /// already running has finished, and no abort runs after it. A live producer rebuilt in place
+    /// reads the same demuxer, so an abort that landed after this would close the successor's read
+    /// (audit 03, cross-slice to the segment pipeline).
+    func retire() {
+        exitGate.lock()
+        retired = true
+        exitGate.unlock()
+    }
+
+    /// Runs the exit's `abort` unless the pump has already retired this watchdog. False when it did
+    /// not run.
+    @discardableResult
+    func performExit(_ abort: () -> Void) -> Bool {
+        exitGate.lock()
+        defer { exitGate.unlock() }
+        guard !retired else { return false }
+        abort()
+        return true
     }
 
     // MARK: - Pump thread
@@ -129,6 +164,26 @@ final class NoCutStallWatchdog: @unchecked Sendable {
     func notePacketRead() {
         lock.lock()
         packetsRead += 1
+        lock.unlock()
+    }
+
+    /// A verified-overlap scan intentionally cannot cut a segment. Keep watching the source for
+    /// starvation without classifying those packets as a stuck cutter.
+    func setReplayChecking(_ checking: Bool, at now: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard replayChecking != checking else { return }
+        replayChecking = checking
+        replayLastPacketAt = checking ? now : nil
+        holdRearmedAt = now
+        consecutiveHolds = 0
+        resetWindowCounters()
+    }
+
+    func noteReplayPacketRead(at now: Date) {
+        lock.lock()
+        packetsRead += 1
+        replayLastPacketAt = now
         lock.unlock()
     }
 
@@ -187,12 +242,22 @@ final class NoCutStallWatchdog: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !exitLatched, reading, let finalizeAt = lastFinalizeAt else { return nil }
+        if replayChecking {
+            // The producer is checking an already-muxed overlap and cannot finalize yet. A dead
+            // source must still be interruptible while it is parked inside av_read_frame.
+            let quietFor = now.timeIntervalSince(replayLastPacketAt ?? finalizeAt)
+            guard quietFor > starvationTimeoutSeconds else { return nil }
+            exitLatched = true
+            return .exitForRetune(makeWindow(stalledFor: quietFor,
+                                             progress: packetsRead - packetsReadAtWindowStart,
+                                             readRate: 0, ptsAdvance: -1))
+        }
         let stalledFor = now.timeIntervalSince(holdRearmedAt ?? finalizeAt)
         let progress = packetsRead - packetsReadAtWindowStart
         let readRate = stalledFor > 0 ? Double(progress) / stalledFor : 0
         let ptsAdvance = (firstVideoPts != Int64.min && lastVideoPts != Int64.min
                           && videoTimeBaseSeconds > 0)
-            ? Double(lastVideoPts - firstVideoPts) * videoTimeBaseSeconds
+            ? Double(SourceTimestampBounds.difference(lastVideoPts, firstVideoPts)) * videoTimeBaseSeconds
             : -1
         switch HLSSegmentProducer.noCutStallAction(
             stalledFor: stalledFor,
@@ -200,7 +265,8 @@ final class NoCutStallWatchdog: @unchecked Sendable {
             videoPtsAdvanceSeconds: ptsAdvance,
             consecutiveHolds: consecutiveHolds,
             servingOutageRunway: servingOutageRunway,
-            hasEverProduced: everFinalized
+            hasEverProduced: everFinalized,
+            starvationTimeoutSeconds: starvationTimeoutSeconds
         ) {
         case .keepReading:
             return nil

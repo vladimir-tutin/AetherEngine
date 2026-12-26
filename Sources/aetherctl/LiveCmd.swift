@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import AetherEngine
 
 // MARK: - high-bitrate seed generation
@@ -119,6 +120,9 @@ func runLive(
     discontinuityAt: Double? = nil,
     realtime: Bool = false,
     fastZap: Bool = false,
+    liveCushion: Double? = nil,
+    startupGrace: Double? = nil,
+    singleSegmentMinimum: Double? = nil,
     pacingPreroll: Double? = nil,
     pacingRate: Double? = nil,
     originLead: Double? = nil,
@@ -191,9 +195,7 @@ func runLive(
         print("aetherctl live: --realtime-rate \(rate)x (origin keeps handing over "
               + "\(rate)x faster than the content happens, for the whole run)")
     }
-    if fastZap {
-        print("aetherctl live: --fast-zap set, LoadOptions.liveJoinProfile = .fastZap (AE#195)")
-    }
+    print("aetherctl live: LoadOptions.liveJoinProfile = \(fastZap ? ".fastZap (default)" : ".standard (--standard-join)")")
 
     let liveURL: URL
     do {
@@ -261,6 +263,9 @@ func runLive(
             return
         }
         box.value = await liveSmokeTest(url: liveURL, seconds: playSeconds, fastZap: fastZap,
+                                        liveCushion: liveCushion,
+                                        startupGrace: startupGrace,
+                                        singleSegmentMinimum: singleSegmentMinimum,
                                         dvrWindow: dvrWindow, measureRSS: measureRSS,
                                         reportCacheBytes: reportCacheBytes,
                                         checkMonotonic: discontinuityAt != nil,
@@ -275,6 +280,9 @@ func runLive(
 @MainActor
 private func liveSmokeTest(url: URL, seconds playSeconds: Double,
                            fastZap: Bool = false,
+                           liveCushion: Double? = nil,
+                           startupGrace: Double? = nil,
+                           singleSegmentMinimum: Double? = nil,
                            dvrWindow: Double? = nil,
                            measureRSS: Bool = false,
                            reportCacheBytes: Bool = false,
@@ -292,10 +300,30 @@ private func liveSmokeTest(url: URL, seconds playSeconds: Double,
     options.suppressDisplayCriteria = true
     options.dvrWindowSeconds = dvrWindow
     options.liveJoinProfile = fastZap ? .fastZap : .standard
+    options.liveEdgeCushionSeconds = liveCushion
+    options.liveStartupGraceSeconds = startupGrace
+    options.liveStartupSingleSegmentMinimumSeconds = singleSegmentMinimum
 
     // AE#195: load elapsed includes the startup-cushion gate, so this is the join-latency metric
     // a --realtime fixture A/Bs between profiles.
     let loadStartedAt = Date()
+    // The 1 Hz JOIN line below quantizes to a second, too coarse to compare against a reporter's
+    // stopwatch. These lines carry each checkpoint and phase change to the millisecond, from load start.
+    var startupTimeline: Set<AnyCancellable> = []
+    engine.$startupProgress
+        .compactMap { $0?.checkpoint }
+        .removeDuplicates()
+        .sink { checkpoint in
+            print(String(format: "  STARTUP +%.3fs %@", Date().timeIntervalSince(loadStartedAt), "\(checkpoint)"))
+        }
+        .store(in: &startupTimeline)
+    engine.$playbackPhase
+        .removeDuplicates()
+        .sink { phase in
+            print(String(format: "  PHASE +%.3fs %@", Date().timeIntervalSince(loadStartedAt), "\(phase)"))
+        }
+        .store(in: &startupTimeline)
+    defer { startupTimeline.removeAll() }
     do {
         // AE#509: a live join with a host-supplied resume anchor had no harness. The anchor a host
         // holds is on the PUBLISHED axis (the only one it is shown), the mount seek spends it on the
@@ -847,7 +875,8 @@ private func liveFreezeTest(url: URL, seconds playSeconds: Double, dvrWindow: Do
     // the closed window to its end while the source, once it returns, has moved a backlog ahead of it.
     options.dvrWindowSeconds = liveOnly ? nil : dvrWindow
     if liveOnly {
-        print("  live-only: LoadOptions.dvrWindowSeconds = nil (the session advertises no rewind)")
+        options.rejoinsLiveEdgeAfterStall = false
+        print("  live-only: no DVR window, host owns rewind (rejoinsLiveEdgeAfterStall = false)")
     }
     // AE#454: the master route is the DEVICE default for a live session with any subtitle track (and
     // on tvOS for every HEVC one), and it is the route the harness never exercised: `useMaster=false`

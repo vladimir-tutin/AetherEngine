@@ -4,6 +4,38 @@ import AVFoundation
 
 extension AetherEngine {
 
+    /// Reads presentation evidence from the active local video pipeline, without waiting for a frame.
+    /// Native readiness can briefly fall during item swaps. Software metrics count non-dropped frames
+    /// cumulatively and do not prove a picture survived a flush. Hosts may latch a true for startup,
+    /// but must not treat a false as a request to restore a poster or as evidence of lost playback.
+    /// Unavailable metrics (including visionOS 1.0), cancellation and a superseded session return false.
+    public func hasRenderedVideoFrame() async -> Bool {
+        await hasRenderedVideoFrame(readSoftwareMetrics: { await $0.loadRenderMetrics() })
+    }
+
+    // Keep the asynchronous read injectable so a replacement load can be tested while it is pending.
+    func hasRenderedVideoFrame(
+        readSoftwareMetrics: @MainActor (SoftwarePlaybackHost) async -> SampleBufferRenderer.RenderMetrics?
+    ) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        switch playbackBackend {
+        case .native:
+            // A reused layer may still hold the outgoing item's picture until the next load mounts.
+            return hasFirstFrameReadyForDisplay && nativeHost?.playerLayer.isReadyForDisplay == true
+        case .software:
+            guard let host = softwareHost else { return false }
+            let generation = loadGeneration
+            guard let metrics = await readSoftwareMetrics(host),
+                  !Task.isCancelled, loadGeneration == generation,
+                  playbackBackend == .software, softwareHost === host else { return false }
+            // Each software host owns one renderer for its lifetime, so host identity also fences
+            // the surface whose asynchronous counters answered.
+            return metrics.total > metrics.dropped
+        case .none, .audio, .aether:
+            return false
+        }
+    }
+
     /// #220 diagnostic opt-in: appends a live large-block census (blocks >= 1 MB, bucketed by
     /// size class) to the 30 s memprobe line. A flat `mallocBlocks` with a rising `mallocMB`
     /// identifies "one large buffer is growing" but not which one; the census names the size
@@ -165,6 +197,8 @@ extension AetherEngine {
     func verifyPlacementAgainstLoadedRanges(session: HLSVideoEngine) {
         placementVerificationTask?.cancel()
         guard session.hasPlacementAwaitingMeasurement else { return }
+        // AE#1247: the landing that led to this placement, not whichever seek comes after it.
+        let seekLanding = nativeHost?.lastSeekItemSeconds
         placementVerificationTask = Task { @MainActor [weak self, weak session] in
             var samplesSinceAnswered = 0
             var lastRanges: [(Double, Double)] = []
@@ -184,7 +218,8 @@ extension AetherEngine {
                 // axis at all. Asked as "which run is new here", a later seek's run answers for it
                 // (measured against the picture: 21 s of error, and 41.667 s on the wide fixture).
                 if let run = HLSVideoEngine.placementRunStart(
-                    ranges: ranges, predictedSeam: pending.seam, rawSeam: pending.rawSeam) {
+                    ranges: ranges, predictedSeam: pending.seam, rawSeam: pending.rawSeam,
+                    seekLanding: seekLanding) {
                     session.reconcileAxisWithObservedPlacement(
                         observedItemStart: run.start, itemClock: self.nativeClockSeconds,
                         source: run.source)
@@ -203,7 +238,9 @@ extension AetherEngine {
             }
             guard !Task.isCancelled, let session, let pending = session.pendingPlacement else { return }
             session.resolveUnreadablePlacement(
-                heldInBuffer: HLSVideoEngine.placementIsHeld(ranges: lastRanges, seam: pending.seam),
+                heldInBuffer: HLSVideoEngine.placementIsHeld(
+                    ranges: lastRanges, seam: pending.seam,
+                    seekLanding: seekLanding),
                 answered: session.pendingPlacementDelivery != nil)
         }
     }
@@ -219,6 +256,8 @@ extension AetherEngine {
         HTTPDiscIOReader.resetLifetimeFetchedBytes()
         // #134: currentTime()/loadedTimeRanges are sync XPC reads; hop them off the main actor.
         let probeReadQueue = DispatchQueue(label: "engine.memprobe.avfread", qos: .utility)
+        let cpuSampler = ThreadCPUSampler()
+        _ = cpuSampler.sample()
         memoryProbeTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
@@ -337,6 +376,9 @@ extension AetherEngine {
                     // `avioFetchedMB` does not see at all, so without it the one path doing the
                     // reading is the one path with no counter.
                     + (discFetchedMB > 0 ? "discFetchedMB=\(discFetchedMB) " : "")
+                    // `LoadOptions.sharesSourceBytes`: memory the store holds now and at its peak, and
+                    // what it served instead of the link. Absent when the session has no store.
+                    + Self.sourceByteStoreFragment(self.sourceByteStore?.status)
                     + "cacheCount=\(cacheCount) cacheMB=\(cacheMB) "
                     + "packetsWritten=\(packetsWritten) "
                     + "audioFifo=\(audioFifo) "
@@ -371,6 +413,9 @@ extension AetherEngine {
                     + "seams=\(self.presentationAxis.seams.count)"
 
                 EngineLog.emit(line, category: .engine)
+                if let cpu = cpuSampler.sample() {
+                    EngineLog.emit("[AetherEngine] cpuprobe t=\(elapsed)s " + cpu.logFragment(), category: .engine)
+                }
 
                 // #250: the steady-state cadence for the subtitle-resolution statement. It rides
                 // the memprobe rather than the 2 Hz drain tick because it states a span, and a
@@ -492,6 +537,28 @@ extension AetherEngine {
 
     // MARK: - Live telemetry bridge
 
+    /// Lifecycle callbacks can arrive after stop or a new load. Only cleanup may publish after
+    /// the owning session has detached; the token still prevents it crossing into its successor.
+    func acceptSessionCacheStatus(_ status: SessionCacheStatus, token: UInt64) {
+        guard token == sessionCacheStatusToken else { return }
+        guard status.cleanupResult != .notRun || nativeVideoSession != nil else { return }
+        diagnostics.sessionCacheStatus = status.withSourceStore(sourceByteStore?.status)
+    }
+
+    /// Read the cache ledger off-main. An old tick must never overwrite a new session or cleanup.
+    func refreshSessionCacheStatus() async {
+        guard let session = nativeVideoSession else { return }
+        let token = sessionCacheStatusToken
+        let generation = loadGeneration
+        let byteStore = sourceByteStore
+        let status = await BlockingWork.detached(priority: .utility) {
+            session.sessionCacheStatus().withSourceStore(byteStore?.status)
+        }.value
+        guard !Task.isCancelled, sessionCacheStatusToken == token, loadGeneration == generation,
+              nativeVideoSession === session else { return }
+        diagnostics.sessionCacheStatus = status
+    }
+
     /// Single write-through point: sampler never reaches into `EngineDiagnostics` directly.
     func applyLiveTelemetry(_ snapshot: LiveTelemetry) {
         diagnostics.liveTelemetry = snapshot
@@ -508,6 +575,12 @@ extension AetherEngine {
     var demuxerBytesFetched: Int64 {
         Self.pumpBytesFetched(software: softwareHost?.demuxerBytesFetched,
                               native: nativeVideoSession?.demuxerBytesFetched)
+    }
+
+    /// AE#514: the played-media ledger of whichever path owns the pump, same precedence as the byte
+    /// counter above. nil before a pipeline exists and on the paths with no pump to feed one.
+    var playedMediaLedger: PlayedMediaLedger? {
+        softwareHost?.playedMediaLedger ?? nativeVideoSession?.playedMediaLedger
     }
 
     /// #306: the precedence itself, as a function, so the ordering is assertable without a live
@@ -576,6 +649,12 @@ extension AetherEngine {
     /// AudioBridge FIFO + swr-delay bytes. Zero when bridge is not active (stream-copy path or video-only source).
     var audioBridgeLiveBytes: Int {
         nativeVideoSession?.audioBridgeLiveBytes ?? 0
+    }
+
+    /// What the object renderer is doing, for `LiveTelemetry.objectAudio`; nil off `objectAudioRendering`.
+    /// AE#1026: both routes render through a `SpatialAudioBridge`, so both report it.
+    var objectAudioActivity: ObjectAudioActivity? {
+        softwareHost?.objectAudioActivity ?? nativeVideoSession?.objectAudioActivity ?? audioHost?.objectAudioActivity
     }
 
     /// Cumulative encoded-audio bytes the bridge has emitted this session. Zero when bridge is not active

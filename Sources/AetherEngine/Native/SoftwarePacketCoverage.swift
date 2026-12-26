@@ -22,6 +22,32 @@ struct SoftwarePacketCoverage: Sendable {
     var rangeCount: Int { ranges.count }
     var isFull: Bool { ranges.count >= maximumRangeCount }
 
+    /// Immutable presentation spans for a background residency snapshot. Never round over a gap.
+    func rangesSeconds(timeBaseNumerator: Int32, timeBaseDenominator: Int32) -> [ClosedRange<Double>] {
+        guard timeBaseNumerator > 0, timeBaseDenominator > 0 else { return [] }
+        return ranges.compactMap { range in
+            guard Int64(exactly: Double(range.lowerBound)) == range.lowerBound,
+                  Int64(exactly: Double(range.upperBound)) == range.upperBound else { return nil }
+            let start = Double(range.lowerBound) * Double(timeBaseNumerator) / Double(timeBaseDenominator)
+            let end = Double(range.upperBound) * Double(timeBaseNumerator) / Double(timeBaseDenominator)
+            guard start.isFinite, end.isFinite, start < end else { return nil }
+            return start...end
+        }
+    }
+
+    /// Linear intersection of sorted, disjoint spans; selected audio is required even when muted.
+    static func intersection(_ video: [ClosedRange<Double>], _ audio: [ClosedRange<Double>]) -> [ClosedRange<Double>] {
+        var result: [ClosedRange<Double>] = []
+        var v = 0, a = 0
+        while v < video.count, a < audio.count {
+            let start = max(video[v].lowerBound, audio[a].lowerBound)
+            let end = min(video[v].upperBound, audio[a].upperBound)
+            if start < end { result.append(start...end) }
+            if video[v].upperBound < audio[a].upperBound { v += 1 } else { a += 1 }
+        }
+        return result
+    }
+
     /// Adds [pts, pts + duration). Invalid or capacity-exceeding input leaves existing coverage
     /// unchanged. Rejecting a sparse extension is conservative: it never claims a missing packet.
     @discardableResult
@@ -53,6 +79,28 @@ struct SoftwarePacketCoverage: Sendable {
         guard ranges.count - (last - first) < maximumRangeCount else { return false }
         ranges.replaceSubrange(first..<last, with: [mergedStart..<mergedEnd])
         return true
+    }
+
+    /// `insert`, but a range that ends at most `maxGapTicks` before `pts` is extended up to it, so the
+    /// two join. Only for a published buffer position (AE#1202); seek and park coverage stay strict.
+    @discardableResult
+    mutating func insert(pts: Int64, duration: Int64, bridgingGapsUpTo maxGapTicks: Int64) -> Bool {
+        guard maxGapTicks > 0, pts != Int64.min, duration > 0 else {
+            return insert(pts: pts, duration: duration)
+        }
+        let (floor, floorOverflow) = pts.subtractingReportingOverflow(maxGapTicks)
+        let (end, endOverflow) = pts.addingReportingOverflow(duration)
+        guard !floorOverflow, !endOverflow else { return insert(pts: pts, duration: duration) }
+        var lower = 0
+        var upper = ranges.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if ranges[middle].upperBound < floor { lower = middle + 1 } else { upper = middle }
+        }
+        guard lower < ranges.count, ranges[lower].upperBound < pts,
+              ranges[lower].lowerBound < pts else { return insert(pts: pts, duration: duration) }
+        let start = ranges[lower].upperBound
+        return insert(pts: start, duration: end - start)
     }
 
     /// Returns the exclusive end of the contiguous interval containing this presentation tick.

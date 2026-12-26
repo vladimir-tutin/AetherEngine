@@ -7,6 +7,8 @@ import Foundation
 /// (`AetherEngine.externalSubtitleTrackIDBase` + registration ordinal) and `isExternal == true`,
 /// selectable through the same `selectSubtitleTrack(index:)` as embedded streams.
 public struct ExternalSubtitleTrack: Sendable, Equatable {
+    var preparationPolicy: ExternalSubtitlePreparationPolicy? = nil
+
     public var url: URL
     public var name: String?
     /// BCP-47 / ISO 639 code, same convention as `TrackInfo.language`.
@@ -14,7 +16,7 @@ public struct ExternalSubtitleTrack: Sendable, Equatable {
     public var isForced: Bool
     public var isHearingImpaired: Bool
     public var isDefault: Bool
-    /// nil forwards `LoadOptions.httpHeaders` (same auth as the media).
+    /// nil inherits `LoadOptions.httpHeaders` only for a same-origin URL, so a third-party host never sees the media's auth.
     public var httpHeaders: [String: String]?
     /// File-extension override ("srt", "ass", "vtt", "ssa") for URLs whose path hides the format.
     public var formatHint: String?
@@ -44,21 +46,24 @@ public struct ExternalSubtitleTrack: Sendable, Equatable {
     }
 
     /// libavcodec decoder name for `TrackInfo.codec`, so host codec checks (ASS styling, text/bitmap
-    /// classification) treat external tracks like embedded ones. Unknown formats fall back to
-    /// "subrip"; `SubtitleDecoder.decodeFile` sniffs the real format at decode time anyway.
+    /// classification) treat external tracks like embedded ones. A `.sup` is a PGS bitmap sidecar
+    /// (#921): labelled "subrip" it joined the text renditions and missed the bitmap OCR path.
+    /// Unknown formats fall back to "subrip"; `SubtitleDecoder.decodeFile` sniffs the real format
+    /// at decode time anyway.
     public static func codecName(url: URL, formatHint: String?) -> String {
         let ext = (formatHint ?? url.pathExtension).lowercased()
         switch ext {
         case "srt", "subrip": return "subrip"
         case "ass", "ssa": return "ass"
         case "vtt", "webvtt": return "webvtt"
+        case "sup": return "pgssub"
         default: return "subrip"
         }
     }
 
-    /// Text formats the engine can turn into a WebVTT rendition (#316). `codecName` deliberately falls
-    /// back to subrip for anything it does not recognise, which is a fine host label but would promise a
-    /// rendition for a `.sup` bitmap sidecar; those stay on the overlay (and Phase D's OCR).
+    /// Text formats the engine can turn into a WebVTT rendition (#316). `codecName` falls back to
+    /// subrip for anything it does not recognise, which is a fine host label but would promise a
+    /// rendition for a bitmap sidecar it cannot name; those stay on the overlay (and Phase D's OCR).
     var isTextFormat: Bool {
         ["srt", "subrip", "ass", "ssa", "vtt", "webvtt"]
             .contains((formatHint ?? url.pathExtension).lowercased())
@@ -73,10 +78,12 @@ public struct ExternalSubtitleTrack: Sendable, Equatable {
         } else {
             resolvedName = "External \(fallbackNumber)"
         }
-        return TrackInfo(id: id, name: resolvedName,
-                         codec: Self.codecName(url: url, formatHint: formatHint),
-                         language: language, channels: 0, isDefault: isDefault,
-                         isForced: isForced, isHearingImpaired: isHearingImpaired,
-                         isExternal: true)
+        var info = TrackInfo(id: id, name: resolvedName,
+                             codec: Self.codecName(url: url, formatHint: formatHint),
+                             language: language, channels: 0, isDefault: isDefault,
+                             isForced: isForced, isHearingImpaired: isHearingImpaired,
+                             isExternal: true)
+        if let name, !name.isEmpty { info.sourceTitle = name }
+        return info
     }
 }

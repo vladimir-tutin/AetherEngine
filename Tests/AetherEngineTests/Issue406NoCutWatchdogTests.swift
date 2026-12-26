@@ -142,6 +142,34 @@ struct Issue406NoCutWatchdogTests {
 
     // MARK: - Parked pump
 
+    @Test("a replay scan is not a cutter wedge while packets keep arriving")
+    func replayScanTracksSourceProgress() {
+        let w = makeWatchdog()
+        w.noteFinalize(at: t0)
+        w.setReplayChecking(true, at: t0.addingTimeInterval(1))
+        for second in stride(from: 2, through: 50, by: 2) {
+            w.noteReplayPacketRead(at: t0.addingTimeInterval(Double(second)))
+            #expect(w.evaluate(now: t0.addingTimeInterval(Double(second) + 1)) == nil)
+        }
+        w.setReplayChecking(false, at: t0.addingTimeInterval(51))
+        #expect(w.evaluate(now: t0.addingTimeInterval(60)) == nil)
+    }
+
+    @Test("a replay scan still aborts a source that stops delivering packets")
+    func replayScanSourceStarvation() {
+        let w = makeWatchdog()
+        w.noteFinalize(at: t0)
+        w.setReplayChecking(true, at: t0.addingTimeInterval(1))
+        w.noteReplayPacketRead(at: t0.addingTimeInterval(2))
+        #expect(w.evaluate(now: t0.addingTimeInterval(36)) == nil)
+        guard case .exitForRetune(let window)? = w.evaluate(now: t0.addingTimeInterval(38)) else {
+            Issue.record("expected a timeout after the last replay packet")
+            return
+        }
+        #expect(window.progress == 1)
+        #expect(window.isWedge == false)
+    }
+
     @Test("a parked pump is not judged, and resuming re-arms the window")
     func parkedPumpIsNotJudged() {
         // The live headroom park sleeps the read thread on purpose (a consumer that stopped
@@ -200,6 +228,22 @@ struct Issue406NoCutWatchdogTests {
         #expect(abs(window.videoPtsAdvanceSeconds - 0.36) < 0.001)  // 9 * 3600 ticks at 90 kHz
     }
 
+    @Test("a PTS advance across opposite ends of Int64 saturates instead of trapping (audit SEG-101)")
+    func ptsAdvanceSaturates() {
+        let w = makeWatchdog()
+        w.noteFinalize(at: t0)
+        w.notePacketRead()
+        w.noteVideoPacket(pts: Int64.min + 1, isKeyframe: true)
+        w.notePacketRead()
+        w.noteVideoPacket(pts: Int64.max, isKeyframe: false)
+        guard case .exitForRetune(let window)? = w.evaluate(now: t0.addingTimeInterval(36)) else {
+            Issue.record("expected an exit")
+            return
+        }
+        #expect(window.videoPtsAdvanceSeconds > 0)
+        #expect(window.videoPtsAdvanceSeconds.isFinite)
+    }
+
     @Test("a video packet without a PTS does not open the advance window")
     func noptsVideoIsNotAnAdvance() {
         let w = makeWatchdog()
@@ -234,5 +278,81 @@ struct Issue406NoCutWatchdogTests {
         }
         #expect(window.packetsRead == 4_000)
         #expect(window.audioPackets == 4_000)
+    }
+
+    // MARK: - Exit gate (audit 03 cross-slice)
+
+    /// The pump reported its exit before its watchdog stopped, and cancelling the timer does not stop
+    /// a tick already running. A live producer rebuilt in place on the same demuxer could then have
+    /// that demuxer closed under it by the old producer's exit.
+    @Test("a retired watchdog runs no exit abort")
+    func retiredWatchdogAbortsNothing() {
+        let w = makeWatchdog()
+        var aborts = 0
+        #expect(w.performExit { aborts += 1 })
+        w.retire()
+        #expect(!w.performExit { aborts += 1 })
+        #expect(aborts == 1)
+    }
+
+    /// R-P3-2: the pump retires the watchdog before it decides its exit reason, and reads the latch
+    /// after. The latch must survive the retirement, and a verdict that lands later must not abort.
+    @Test("the latch stays readable after retire, and a later verdict aborts nothing")
+    func latchSurvivesRetire() {
+        let w = makeWatchdog()
+        w.noteFinalize(at: t0)
+        var aborts = 0
+        #expect(w.evaluate(now: t0.addingTimeInterval(36)) != nil)
+        #expect(w.performExit { aborts += 1 })
+        w.retire()
+        #expect(w.hasLatchedExit)
+        #expect(!w.performExit { aborts += 1 })
+        #expect(aborts == 1)
+
+        let late = makeWatchdog()
+        late.noteFinalize(at: t0)
+        late.retire()
+        #expect(late.evaluate(now: t0.addingTimeInterval(36)) != nil)
+        #expect(!late.performExit { aborts += 1 })
+        #expect(aborts == 1)
+    }
+
+    @Test("retire waits for an abort already running", .timeLimit(.minutes(3)))
+    func retireWaitsForRunningAbort() async throws {
+        let w = makeWatchdog()
+        let entered = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        let order = OrderLog()
+        Thread.detachNewThread {
+            w.performExit {
+                entered.signal()
+                finish.wait()
+                order.append("abort finished")
+            }
+        }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            Thread.detachNewThread {
+                entered.wait()
+                Thread.detachNewThread {
+                    // Lets the abort go only once retire() is already waiting on it.
+                    while !order.contains("retire called") { usleep(1_000) }
+                    usleep(20_000)
+                    finish.signal()
+                }
+                order.append("retire called")
+                w.retire()
+                order.append("retire returned")
+                done.resume()
+            }
+        }
+        #expect(order.entries == ["retire called", "abort finished", "retire returned"])
+    }
+
+    private final class OrderLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var log: [String] = []
+        func append(_ entry: String) { lock.withLock { log.append(entry) } }
+        func contains(_ entry: String) -> Bool { lock.withLock { log.contains(entry) } }
+        var entries: [String] { lock.withLock { log } }
     }
 }

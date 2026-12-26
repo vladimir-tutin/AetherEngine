@@ -54,7 +54,7 @@ extension AetherEngine {
     /// Returns the channels it touched.
     private func rebuildTeletextDrainDecoders() -> [SubtitleChannel] {
         var affected: [SubtitleChannel] = []
-        for (channel, streamIndex) in subtitleDrainTargets {
+        for (channel, streamIndex) in embeddedSubtitleDrainTargets {
             guard let codec = subtitleTracks.first(where: { $0.id == Int(streamIndex) })?.codec,
                   Self.isTeletextSubtitleCodec(codec) else { continue }
             subtitleDrainDecoders[channel] = nil
@@ -66,7 +66,8 @@ extension AetherEngine {
             }
             affected.append(channel)
         }
-        if !affected.isEmpty { subtitleDrainTick() }
+        // The tick decodes off the main actor like the loop's own (audit SUB-R203); the cursors are nil, so it resets.
+        if !affected.isEmpty { requestSubtitleDrainTick() }
         return affected
     }
 }

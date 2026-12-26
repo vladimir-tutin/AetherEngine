@@ -14,17 +14,41 @@ extension SubtitleTextRun {
 /// Plain-text extraction from FFmpeg subtitle rects, shared by `SubtitleDecoder` (sidecar) and `EmbeddedSubtitleDecoder` (in-container) so ASS parsing fixes live in one place.
 enum SubtitleRectText {
 
+    /// Audit SUB-101: the most text of one cue any pass below looks at. A real cue is a few hundred
+    /// bytes; a hostile track can hand over megabytes, and every per-cue pass here runs on the demux
+    /// pump thread under the subtitle tap lock.
+    static let maxCueBytes = 64 * 1024
+
+    /// `text` cut to `maxCueBytes` at a scalar boundary; the same string, untouched, when it fits.
+    static func capped(_ text: String) -> String {
+        guard text.utf8.count > maxCueBytes else { return text }
+        var end = text.unicodeScalars.startIndex
+        var used = 0
+        for scalar in text.unicodeScalars {
+            let next = used + UTF8.width(scalar)
+            if next > maxCueBytes { break }
+            used = next
+            end = text.unicodeScalars.index(after: end)
+        }
+        return String(text[..<end])
+    }
+
     /// Plain text for a rect: prefers `text` field, falls back to parsing the raw ASS `Dialogue:` line (strip 8 header fields, clean tags + escapes).
     static func plainText(for rect: UnsafeMutablePointer<AVSubtitleRect>) -> String? {
         if let textPtr = rect.pointee.text {
-            let s = String(cString: textPtr)
+            let s = boundedString(cString: textPtr)
             let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
         if let assPtr = rect.pointee.ass {
-            return plainText(fromASSEventLine: String(cString: assPtr))
+            return plainText(fromASSEventLine: boundedString(cString: assPtr))
         }
         return nil
+    }
+
+    private static func boundedString(cString pointer: UnsafePointer<CChar>) -> String {
+        let length = strnlen(pointer, maxCueBytes)
+        return String(decoding: UnsafeRawBufferPointer(start: pointer, count: length), as: UTF8.self)
     }
 
     /// Plain text from a raw ASS event line (`ReadOrder,Layer,Style,...,Text`), for surfaces that need
@@ -32,7 +56,7 @@ enum SubtitleRectText {
     /// Sodalite#32). Guarded on the first field being the integer ReadOrder so a plain, comma-heavy
     /// line is never misparsed as an event; non-event lines just get tag/escape cleaning.
     static func plainText(fromASSEventLine line: String) -> String? {
-        var l = line
+        var l = capped(line)
         if l.hasPrefix("Dialogue: ") {
             l.removeFirst("Dialogue: ".count)
         }
@@ -54,17 +78,99 @@ enum SubtitleRectText {
     /// Strip ASS escapes (`\\N` newline, `\\h` hard space) and
     /// `{...}` override tags; nil when nothing displayable remains.
     static func cleanASSBody(_ raw: String) -> String? {
-        var s = raw
+        var s = capped(raw)
         s = s.replacingOccurrences(of: "\\N", with: "\n")
         s = s.replacingOccurrences(of: "\\n", with: "\n")
         s = s.replacingOccurrences(of: "\\h", with: " ")
-        s = s.replacingOccurrences(
-            of: "\\{[^}]*\\}",
-            with: "",
-            options: .regularExpression
-        )
+        s = strippingOverrideBlocks(s)
         let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Drop every `{...}` span: from a `{` to the first `}` after it, so `{a{b}c}` leaves `c}`. A `{`
+    /// with no `}` behind it keeps itself and the rest verbatim, except in drawing mode, where the
+    /// rest goes too.
+    ///
+    /// Text drawn in ASS drawing mode goes: it is vector commands (`m 10 20 l 30 40`), not words.
+    /// Anime typesetting uses drawings for boxes and masks, and these came out as rows of numbers.
+    /// Drawing starts at `\p1` or higher and ends at `\p0` or a bare `\p`, for the rest of the event
+    /// (`drawingScale(inBlock:)` reads the tags).
+    ///
+    /// Audit SUB-101: this was `\\{[^}]*\\}` through `NSRegularExpression`, which rescans to the end
+    /// of the text at every unclosed `{` (20k braces took 2.6 s, doubling cost 4x). One forward pass
+    /// instead: once a `{` finds no `}`, no later one can either. Scanned as UTF-8, so the braces
+    /// match exactly where the regex's UTF-16 units did.
+    static func strippingOverrideBlocks(_ text: String) -> String {
+        guard text.utf8.contains(0x7B) else { return text }
+        let bytes = Array(text.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var index = 0
+        var drawing = false
+        while index < bytes.count {
+            let byte = bytes[index]
+            guard byte == 0x7B else {
+                if !drawing { out.append(byte) }
+                index += 1
+                continue
+            }
+            guard let close = bytes[(index + 1)...].firstIndex(of: 0x7D) else {
+                if !drawing { out.append(contentsOf: bytes[index...]) }
+                break
+            }
+            if let scale = drawingScale(inBlock: bytes[(index + 1)..<close]) { drawing = scale > 0 }
+            index = close + 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// The drawing scale an override block leaves in force, or nil when it changes nothing. Read the
+    /// way libass's `ass_parse_tags` reads it, and the last tag that sets it wins:
+    ///
+    /// - `\p<n>` sets it to `n`, parsed like `strtoll`: leading spaces and a sign are fine, so `\p 1`
+    ///   draws, and a bare `\p` or a negative value is 0 and ends drawing.
+    /// - Tags inside `\t(...)` count, because libass parses them like any other tag and `\p` has no
+    ///   animation guard. Inside the parentheses of any other tag they are only an argument.
+    /// - `\pos(...)` and `\pbo<n>` are other tags. `\r` does not end drawing: libass resets the
+    ///   scale only at the start of an event (`init_render_context`), not in `ass_reset_render_context`.
+    static func drawingScale<Bytes: Collection>(inBlock block: Bytes) -> Int? where Bytes.Element == UInt8 {
+        var scale: Int?
+        var tag: [UInt8] = []
+        var inTag = false
+        var depth = 0
+        func finish() {
+            defer { tag.removeAll(keepingCapacity: true) }
+            guard tag.first == 0x70, !tag.starts(with: "pos".utf8), !tag.starts(with: "pbo".utf8) else { return }
+            var digits = tag.dropFirst().drop(while: { $0 == 0x20 || $0 == 0x09 })
+            var negative = false
+            if let sign = digits.first, sign == 0x2B || sign == 0x2D {
+                negative = sign == 0x2D
+                digits = digits.dropFirst()
+            }
+            var value = 0
+            for byte in digits {
+                guard (0x30...0x39).contains(byte) else { break }
+                value = min(value * 10 + Int(byte - 0x30), 1_000)
+            }
+            scale = negative ? 0 : value
+        }
+        for byte in block {
+            if byte == 0x5C, depth == 0 { // a backslash outside an argument list starts a new tag
+                finish()
+                inTag = true
+                continue
+            }
+            // libass skips spaces between the backslash and the tag name.
+            if inTag, tag.isEmpty, byte == 0x20 || byte == 0x09 { continue }
+            if byte == 0x28 {
+                // `\t(` holds tags that libass parses again, so its parentheses do not hide them.
+                if !(inTag && tag.first == 0x74) { depth += 1 }
+            }
+            if byte == 0x29 { depth = max(0, depth - 1) }
+            if inTag { tag.append(byte) }
+        }
+        finish()
+        return scale
     }
 
     /// Default ASS play resolution (`ASS_DEFAULT_PLAYRESX/Y`, libavcodec/ass.h). Every event line
@@ -88,7 +194,9 @@ enum SubtitleRectText {
             }
             return nil
         }
-        guard let x = value("PlayResX"), let y = value("PlayResY"), x > 0, y > 0 else { return nil }
+        // `Double(_:)` accepts `inf` and `nan` (audit SUB-112).
+        guard let x = value("PlayResX"), let y = value("PlayResY"), x > 0, y > 0,
+              x.isFinite, y.isFinite else { return nil }
         return CGSize(width: x, height: y)
     }
 
@@ -117,7 +225,8 @@ enum SubtitleRectText {
     /// Inline state comes from `\c`/`\1c` (BGR; a bare tag or unparseable value resets to the page
     /// default), `\b`, `\i`, `\u`, `\s`, `\fn`, `\fs` and `\r`. Cue-level `\an` and `\pos` are
     /// lifted out into the placement, with `\pos` normalized against `playRes`. Applies `\N`/`\n`
-    /// -> newline and `\h` -> space. Tags that merely look like these (`\be`, `\bord`, `\iclip`,
+    /// -> newline and `\h` -> space. Text in drawing mode (`\p1` and up, see `drawingScale`) is
+    /// vector commands and is left out. Tags that merely look like these (`\be`, `\bord`, `\iclip`,
     /// `\shad`, `\fscx`, `\fsp`) are left alone. Adjacent runs of equal styling are collapsed.
     /// nil when nothing displayable remains.
     ///
@@ -128,7 +237,7 @@ enum SubtitleRectText {
     static func styledRuns(fromASSEventLine line: String,
                            playRes: CGSize = SubtitleRectText.defaultASSPlayRes)
         -> (runs: [SubtitleTextRun], placement: SubtitleTextPlacement?, firstTextRow: Int)? {
-        var body = line
+        var body = capped(line)
         if body.hasPrefix("Dialogue: ") { body.removeFirst("Dialogue: ".count) }
         let parts = body.split(separator: ",", maxSplits: 8, omittingEmptySubsequences: false)
         let text: String = (parts.count == 9 && Int(parts[0]) != nil) ? String(parts[8]) : body
@@ -138,6 +247,8 @@ enum SubtitleRectText {
         var style = RunStyle()
         var alignment: Int?
         var position: CGPoint?
+        // In ASS drawing mode (`\p1` and up) the text is vector commands, never shown as words.
+        var drawing = false
 
         func flush() {
             guard !current.isEmpty else { return }
@@ -155,8 +266,8 @@ enum SubtitleRectText {
             let c = chars[i]
             if c == "\\", i + 1 < chars.count {
                 let n = chars[i + 1]
-                if n == "N" || n == "n" { current += "\n"; i += 2; continue }
-                if n == "h" { current += " "; i += 2; continue }
+                if n == "N" || n == "n" { if !drawing { current += "\n" }; i += 2; continue }
+                if n == "h" { if !drawing { current += " " }; i += 2; continue }
             }
             if c == "{" {
                 var j = i + 1
@@ -165,12 +276,13 @@ enum SubtitleRectText {
                 var next = style
                 applyOverrides(block, to: &next, alignment: &alignment,
                                position: &position, playRes: playRes)
+                if let scale = drawingScale(inBlock: block.utf8) { drawing = scale > 0 }
                 // The text collected so far belongs to the style in force before this block.
                 if next != style { flush(); style = next }
                 i = (j < chars.count) ? j + 1 : j
                 continue
             }
-            current.append(c)
+            if !drawing { current.append(c) }
             i += 1
         }
         flush()
@@ -248,14 +360,18 @@ enum SubtitleRectText {
             Double($0.trimmingCharacters(in: .whitespaces))
         }
         guard parts.count == 2, let x = parts[0], let y = parts[1] else { return nil }
-        return CGPoint(x: x / playRes.width, y: y / playRes.height)
+        // Audit SUB-112: a NaN or infinite tag (`Double(_:)` accepts both) breaks the [0, 1]
+        // contract, and a host laying out with it raises; the cue falls back to its alignment.
+        let normalized = CGPoint(x: x / playRes.width, y: y / playRes.height)
+        guard normalized.x.isFinite, normalized.y.isFinite else { return nil }
+        return normalized
     }
 
     /// Trim whitespace and newlines across the edges of a run sequence, so a styled cue matches
     /// what the plain path produces. libzvbi teletext ass can prefix a row-positioning newline that
     /// would otherwise render as a blank line ONLY on styled cues (#107). Interior blank lines are
     /// NOT folded here: that is teletext-specific and lives in `teletextBody`.
-    private static func edgeTrimmed(_ runs: [SubtitleTextRun]) -> [SubtitleTextRun]? {
+    static func edgeTrimmed(_ runs: [SubtitleTextRun]) -> [SubtitleTextRun]? {
         var cleaned = runs.filter { !$0.text.isEmpty }
         // Edge-trim leading/trailing whitespace and newlines across the run sequence so a coloured
         // cue matches the plain path (teletextBody flattens + trims the .text case). libzvbi
@@ -265,11 +381,11 @@ enum SubtitleRectText {
         // Predicate matches the plain path's `.whitespacesAndNewlines` (Unicode Zs plus tab plus
         // the newline characters). A literal-space/tab/newline test let U+00A0 survive on a styled
         // cue that an unstyled one trimmed, so the two paths disagreed on the same payload.
-        while let first = cleaned.first {
-            let d = String(first.text.drop(while: \.isWhitespace))
-            if d.isEmpty { cleaned.removeFirst(); continue }
-            cleaned[0] = first.withText(d)
-            break
+        // Audit SUB-110: one `removeFirst(k)`, not one shift of the whole array per blank run.
+        let leadingBlank = cleaned.firstIndex { !$0.text.allSatisfy(\.isWhitespace) } ?? cleaned.count
+        cleaned.removeFirst(leadingBlank)
+        if let first = cleaned.first {
+            cleaned[0] = first.withText(String(first.text.drop(while: \.isWhitespace)))
         }
         while let last = cleaned.last {
             var s = last.text

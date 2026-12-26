@@ -11,9 +11,10 @@ extension HLSVideoEngine {
     enum DVVariant {
         case none              // not DV
         case profile5          // HEVC P5  (IPT-PQ-c2, no base)     → dvh1 + PQ
+        case profile20         // HEVC P20 (MV-HEVC 3D, P5 base)    → dvh1.20 in 3D, served as P5 in 2D
         case profile81         // HEVC P8.1 with HDR10-compat base  → dvh1 + PQ  (on DV display)
         case profile84         // HEVC P8.4 with HLG-compat base    → hvc1 + HLG + SUPPLEMENTAL dvh1/db4h
-        case profile7          // HEVC P7 dual-layer (BL = HDR10)   → hvc1 + PQ (BL only)
+        case profile7          // HEVC P7 dual-layer (BL = HDR10)   → RPU converted to 8.1, EL dropped, routed as P8.1
         case profile82         // HEVC P8.2 with SDR-compat base    → play Rec.709 base as plain hvc1
         case av1Profile10      // AV1 P10.0 (no base)               → dav1 + PQ
         case av1Profile101     // AV1 P10.1 with HDR10-compat base  → av01 + PQ + SUPPLEMENTAL dav1
@@ -56,6 +57,7 @@ extension HLSVideoEngine {
         // (AVPlayer accepts AVC but not AVC+DV per DrHurt's matrix).
         if codecID == AV_CODEC_ID_HEVC {
             if profile == 5 { return .profile5 }
+            if profile == 20 { return .profile20 }
             if profile == 7 { return .profile7 }
             if profile == 8 {
                 switch compat {
@@ -97,7 +99,7 @@ extension HLSVideoEngine {
         /// What the muxer does with the source dvcC on the way into init.mp4.
         /// See `MP4SegmentMuxer.DoviConfigPolicy`.
         let doviConfig: MP4SegmentMuxer.DoviConfigPolicy
-        /// Per-packet RPU rewrite P7 -> P8.1 via DoviRpuConverter; true only for P7 on a DV panel.
+        /// Per-packet RPU rewrite P7 -> P8.1 via DoviRpuConverter; true for every P7 not served as its base layer.
         let convertP7ToProfile81: Bool
         let dvVariant: DVVariant
 
@@ -140,6 +142,14 @@ extension HLSVideoEngine {
     /// (media-direct, no CODECS) hid it, but once HEVC is signaled through a master (below) a strict
     /// Apple TV rejects the Main10 declaration against the Main hvcC in the init; macOS / the Simulator
     /// tolerate the mismatch. Deriving the string from the actual hvcC keeps master and init consistent.
+    /// AE#674: the highest `general_level_idc` a master's CODECS declares (5.1, which covers 2160p60).
+    /// Encoders stamp 5.2 (156) on 1080p24 streams, and AVPlayer screens a master variant's declared
+    /// level against the device: an Apple TV 4K refuses 5.2 with -11848 / CoreMedia -15517 on every
+    /// attempt, DV and reduced master alike, while the same bytes decode media-direct, where nothing
+    /// is declared. The init's hvcC keeps the stated level; only the attribute is capped. A stream
+    /// that genuinely needs more would end on the media playlist anyway, so capping costs it nothing.
+    static let maxDeclaredHEVCLevel = 153
+
     static func hevcCodecsString(
         fromConfigRecord hvcC: [UInt8],
         sampleEntry: String = "hvc1"
@@ -174,7 +184,8 @@ extension HLSVideoEngine {
         var trimmedConstraints = constraintBytes
         while let last = trimmedConstraints.last, last == 0 { trimmedConstraints.removeLast() }
         let tier = tierFlag == 1 ? "H" : "L"
-        var s = "\(sampleEntry).\(spacePrefix)\(profileIDC).\(compatHex).\(tier)\(levelIDC)"
+        let declaredLevel = min(Int(levelIDC), maxDeclaredHEVCLevel)
+        var s = "\(sampleEntry).\(spacePrefix)\(profileIDC).\(compatHex).\(tier)\(declaredLevel)"
         if !trimmedConstraints.isEmpty {
             s += "." + trimmedConstraints.map { String(format: "%02x", $0) }.joined(separator: ".")
         }
@@ -255,9 +266,9 @@ extension HLSVideoEngine {
             profile: codecpar.pointee.profile, level: codecpar.pointee.level)
     }
 
-    /// Derive the plain-HEVC CODECS string from the source hvcC (or the SPS of Annex-B extradata) when
-    /// parseable, else fall back to the legacy Main10 form. Used only by the non-DV `.none` / `.profile82` branch; DV variants keep their
-    /// deliberate `hvc1.2.4` (Main10 PQ base) declaration.
+    /// Derive the HEVC CODECS string from the source hvcC (or the SPS of Annex-B extradata) when
+    /// parseable, else fall back to the Main10 form. Every hvc1 route uses it, the DV ones included
+    /// (AE#674): their base layer is the hvcC in the init, so the master declares what that states.
     private func plainHEVCCodecs(
         codecpar: UnsafePointer<AVCodecParameters>,
         fallbackLevel hevcLevel: Int
@@ -273,8 +284,19 @@ extension HLSVideoEngine {
         return "hvc1.2.4.L\(hevcLevel)"
     }
 
+    private func logForcedRouteYieldsToHDR10Plus(profile: String) {
+        EngineLog.emit(
+            "[HLSVideoEngine] Sodalite#245: HEVC DV Profile \(profile) carries HDR10+ and the host prefers it; "
+            + "keeping the native route instead of the AE#455 Profile 5 packaging",
+            category: .session
+        )
+    }
+
+    /// `stereoMultiview` is whether the session presents an MV-HEVC source's second view
+    /// (`StereoVideoSignal.multiview`). Only Dolby Vision Profile 20 routes differently on it.
     func resolveCodecRoute(
-        codecpar: UnsafePointer<AVCodecParameters>
+        codecpar: UnsafePointer<AVCodecParameters>,
+        stereoMultiview: Bool = false
     ) throws -> CodecRoute {
         let codecID = codecpar.pointee.codec_id
 
@@ -430,7 +452,7 @@ extension HLSVideoEngine {
             // HEVC DV variants can't reach this switch (classifyDVVariant
             // is called with AV_CODEC_ID_AV1) but Swift's exhaustivity
             // check needs explicit handling.
-            case .profile5, .profile81, .profile84, .profile7, .profile82:
+            case .profile5, .profile20, .profile81, .profile84, .profile7, .profile82:
                 throw HLSVideoEngineError.unsupportedDVProfile(profile: -1, compatID: -1)
             }
         }
@@ -476,7 +498,7 @@ extension HLSVideoEngine {
         let dvLevelRaw = Int(dvRecord?.dv_level ?? 0)
         let dvLevel = dvLevelRaw > 0 ? dvLevelRaw : 6
         let hevcLevelRaw = Int(codecpar.pointee.level)
-        let hevcLevel = hevcLevelRaw > 0 ? hevcLevelRaw : 150
+        let hevcLevel = hevcLevelRaw > 0 ? min(hevcLevelRaw, Self.maxDeclaredHEVCLevel) : 150
         let dvLevelStr = String(format: "%02d", dvLevel)
 
         if let r = dvRecord {
@@ -551,6 +573,39 @@ extension HLSVideoEngine {
                 convertP7ToProfile81: false,
                 dvVariant: dvVariant
             )
+        case .profile20:
+            if stereoMultiview {
+                // 3D: the source as it is. The record stays Profile 20, the samples keep both views, and
+                // the muxer writes lhvC beside hvcC (`StereoVideoSignal.multiview`).
+                return CodecRoute(
+                    codecTagOverride: "dvh1",
+                    videoRange: .pq,
+                    primaryCodecs: "dvh1.20.\(dvLevelStr)",
+                    supplementalCodecs: nil,
+                    doviConfig: .keep,
+                    convertP7ToProfile81: false,
+                    dvVariant: dvVariant
+                )
+            }
+            // 2D: served as Profile 5. The base view is a Profile 5 base view and its RPU a Profile 5 RPU;
+            // the second view's NAL units stay in the samples and the decoder skips them, since without
+            // lhvC nothing declares their layer. The record rewrite also moves the version from 3.0 to
+            // 1.0: VideoToolbox refuses a Profile 5 record that says 3.0 (-12910, measured on macOS 27
+            // against a real Profile 20 sample, every other box and the samples ruled out one by one).
+            EngineLog.emit(
+                "[HLSVideoEngine] DV Profile 20 (MV-HEVC) in 2D: serving the base view as Profile 5 "
+                + "(dvh1, dvcC profile=5 version=1.0, CODECS=dvh1.05.\(dvLevelStr)), second view skipped",
+                category: .session
+            )
+            return CodecRoute(
+                codecTagOverride: "dvh1",
+                videoRange: .pq,
+                primaryCodecs: "dvh1.05.\(dvLevelStr)",
+                supplementalCodecs: nil,
+                doviConfig: .rewriteToProfile5,
+                convertP7ToProfile81: false,
+                dvVariant: dvVariant
+            )
         case .profile81:
             // P8.1 (HDR10-compat base).
             // DV panel: hvc1 + dvvC (muxer writes dvvC automatically) + SUPPLEMENTAL dvh1.08.XX/db1p.
@@ -573,7 +628,13 @@ extension HLSVideoEngine {
             //
             // P8.1 only. P8.4's base layer is HLG, and a profile-5 dvcC on an HLG `colr` is a container
             // that contradicts itself; nobody has measured that and it is not what was reported.
-            if !effectiveDvMode && forceDolbyVisionOnNonDVDisplay {
+            //
+            // Sodalite#245: a source that also carries HDR10+ keeps the route below when the host prefers
+            // it, so the panel receives the base layer with its HDR10+ instead of the composed HDR10.
+            if !effectiveDvMode && forceDolbyVisionOnNonDVDisplay && forcedDolbyVisionYieldsToHDR10Plus {
+                logForcedRouteYieldsToHDR10Plus(profile: "8.1")
+            }
+            if !effectiveDvMode && forceDolbyVisionOnNonDVDisplay && !forcedDolbyVisionYieldsToHDR10Plus {
                 EngineLog.emit(
                     "[HLSVideoEngine] AE#455: serving HEVC DV Profile 8.1 as Profile 5 "
                     + "(dvh1 sample entry, dvcC profile=5 compat=0, CODECS=dvh1.05.\(dvLevelStr)) "
@@ -613,7 +674,7 @@ extension HLSVideoEngine {
             return CodecRoute(
                 codecTagOverride: "hvc1",
                 videoRange: .pq,
-                primaryCodecs: "hvc1.2.4.L\(hevcLevel)",
+                primaryCodecs: plainHEVCCodecs(codecpar: codecpar, fallbackLevel: hevcLevel),
                 supplementalCodecs: supplemental,
                 doviConfig: doviConfig,
                 convertP7ToProfile81: false,
@@ -635,32 +696,59 @@ extension HLSVideoEngine {
             return CodecRoute(
                 codecTagOverride: "hvc1",
                 videoRange: .hlg,
-                primaryCodecs: "hvc1.2.4.L\(hevcLevel)",
+                primaryCodecs: plainHEVCCodecs(codecpar: codecpar, fallbackLevel: hevcLevel),
                 supplementalCodecs: supplemental,
                 doviConfig: doviConfig,
                 convertP7ToProfile81: false,
                 dvVariant: dvVariant
             )
         case .profile7:
-            // P7 dual-layer (UHD-BD). DV panel: convert RPU P7->P8.1 per-packet (DoviRpuConverter),
-            // drop EL, rewrite container dvcC to P8.1, route as hvc1 + SUPPLEMENTAL dvh1.08.XX/db1p.
-            // Non-DV panel: no Apple P7 decoder; strip dvcC, play PQ HEVC HDR10 base.
-            let supplemental: String?
-            let doviConfig: MP4SegmentMuxer.DoviConfigPolicy
-            if effectiveDvMode {
-                supplemental = "dvh1.08.\(dvLevelStr)/db1p"
-                doviConfig = .rewriteToProfile81
-            } else {
-                supplemental = nil
-                doviConfig = .strip
+            // P7 dual-layer (UHD-BD). With preferDualLayerDolbyVision on and the box able to afford it,
+            // VideoRoutingPolicy sends a FEL to the software dual-layer route instead (SoftwarePlaybackHost +
+            // DualLayerVideoDecoder), which keeps the enhancement layer; every other P7 load lands here.
+            //
+            // Native route: convert the RPU P7 -> P8.1 per packet (DoviRpuConverter, libdovi
+            // mode 2), drop the EL, rewrite the container dvcC to P8.1, and from there on serve exactly
+            // what a P8.1 source is served, on every display. The way mpv treats Profile 7 without an EL
+            // decoder: base layer plus RPU, never the bare base layer.
+            //
+            // The non-DV branch used to strip the record and skip the conversion, playing the HDR10 base
+            // with its static metadata only. That was the P8.1 non-DV route of the same era (tvOS 26.0
+            // -11868), and P8.1 dropped the strip once it stopped reproducing on 26.6 (see that branch):
+            // the kept dvvC is what makes AVPlayer tone-map from the RPU on a panel without DV, the
+            // SUPPLEMENTAL is inert there. A converted P7 is a P8.1 bitstream, so the reasoning carries
+            // over unchanged; leaving P7 behind cost every P7 source its RPU on HDR10 / SDR panels, on
+            // every Mac (no per-mode table, so `effectiveDvMode` is false unless the host asserts DV),
+            // and shipped the EL NAL units (up to a FEL's bitrate) into segments that nothing decodes.
+            // AE#455 applies to the converted stream the way it applies to a native P8.1.
+            // Sodalite#245 applies here too, for the same reason as on the P8.1 branch.
+            if !effectiveDvMode && forceDolbyVisionOnNonDVDisplay && forcedDolbyVisionYieldsToHDR10Plus {
+                logForcedRouteYieldsToHDR10Plus(profile: "7 (converted to 8.1)")
+            }
+            if !effectiveDvMode && forceDolbyVisionOnNonDVDisplay && !forcedDolbyVisionYieldsToHDR10Plus {
+                EngineLog.emit(
+                    "[HLSVideoEngine] AE#455: serving HEVC DV Profile 7 (converted to 8.1) as Profile 5 "
+                    + "(dvh1 sample entry, dvcC profile=5 compat=0, CODECS=dvh1.05.\(dvLevelStr)) "
+                    + "so AVPlayer composes the RPU on a display without Dolby Vision",
+                    category: .session
+                )
+                return CodecRoute(
+                    codecTagOverride: "dvh1",
+                    videoRange: .pq,
+                    primaryCodecs: "dvh1.05.\(dvLevelStr)",
+                    supplementalCodecs: nil,
+                    doviConfig: .rewriteToProfile5,
+                    convertP7ToProfile81: true,
+                    dvVariant: dvVariant
+                )
             }
             return CodecRoute(
                 codecTagOverride: "hvc1",
                 videoRange: .pq,
-                primaryCodecs: "hvc1.2.4.L\(hevcLevel)",
-                supplementalCodecs: supplemental,
-                doviConfig: doviConfig,
-                convertP7ToProfile81: effectiveDvMode,
+                primaryCodecs: plainHEVCCodecs(codecpar: codecpar, fallbackLevel: hevcLevel),
+                supplementalCodecs: "dvh1.08.\(dvLevelStr)/db1p",
+                doviConfig: .rewriteToProfile81,
+                convertP7ToProfile81: true,
                 dvVariant: dvVariant
             )
         case .unknown:

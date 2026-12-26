@@ -30,21 +30,76 @@ final class DisplayCriteriaController {
     /// which on unobservable-DV panels otherwise burns the full ~3s waitForSwitch cap on every channel change.
     private var lastApplied: AppliedCriteria?
 
-    /// Has a criteria write ever demonstrably driven THIS display into HDR (headroom observed above 1.0)?
+    /// Has this display demonstrably engaged HDR (headroom observed above 1.0, or an HDR master accepted)?
     ///
-    /// Deliberately never cleared, not by `reset()` and not by a switch that ends at headroom 1.0. The
-    /// headroom collapses while HDR video is on the screen (see `panelPresentsHDR`), so its absence at
-    /// exactly the moment a load asks proves nothing, and any invalidation rule built on it would re-arm
-    /// the very false negative this exists to answer. A display change cannot strand it either:
+    /// Never cleared by `reset()` or by a switch that ends at headroom 1.0. The headroom collapses while
+    /// HDR video is on the screen (see `panelPresentsHDR`), so its absence at exactly the moment a load asks
+    /// proves nothing, and any invalidation rule built on it would re-arm the very false negative this
+    /// exists to answer. Only an event that can mean a changed output configuration clears it: leaving for
+    /// the background or a refused HDR master (`forgetPanelProof`). A display change cannot strand it either:
     /// `effectiveVideoFormat` clamps to `displayCapabilities` before `apply()`, so an SDR route writes SDR
     /// criteria and never consults the proof.
-    private var panelProvenToEngageHDR: Bool = false
+    ///
+    /// Process-wide, like the display it describes: a host that builds an engine per item gets a fresh
+    /// controller for every load, and an instance flag lost the proof at every one, so an Apple TV whose
+    /// headroom never moves read `provenHDR=no` on the next title moments after AVFoundation had
+    /// accepted an HDR master on it. Readable for the tests; set only through `notePanelEngagedHDR`,
+    /// a headroom reading, and cleared by `forgetPanelProof`.
+    private static var panelProvenToEngageHDRInProcess = false {
+        didSet { if panelProvenToEngageHDRInProcess { observeProofInvalidation() } }
+    }
+    private(set) var panelProvenToEngageHDR: Bool {
+        get { Self.panelProvenToEngageHDRInProcess }
+        set { Self.panelProvenToEngageHDRInProcess = newValue }
+    }
+
+    #if os(iOS) || os(tvOS)
+    /// Installed once, the first time the proof latches, and kept for the process: the proof outlives
+    /// every engine (and every engine's lifecycle observers), so its invalidation must too.
+    private static var proofInvalidationObserver: NSObjectProtocol?
+
+    private static func observeProofInvalidation() {
+        guard proofInvalidationObserver == nil else { return }
+        proofInvalidationObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { forgetPanelProof("leaving for the background") }
+        }
+    }
+    #else
+    private static func observeProofInvalidation() {}
+    #endif
 
     #if os(tvOS)
     /// #339: armed at the criteria write, not when the play gate opens, so an engine-written switch is
     /// observable end to end instead of having to be guessed at from the in-progress flag.
     private let observation = SwitchObservation()
+    /// DEC-105: what is left of the observed-end wait for the armed switch (`observedEndCap`).
+    private var observedEndBudget: ObservedEndBudget?
+    /// AE#950: the panel's cadence read up to the criteria write, started by `beginPreWriteCadence()`.
+    private var preWriteCadence: DisplayLinkSampler?
     #endif
+
+    /// AE#950: how the panel's cadence just before a write related to the rate that write asked for, keyed
+    /// by the arm generation of that write so a later gate without a write of its own cannot read it.
+    /// `switchInFlight` is the system's in-progress flag read just before that write (AE#950 round 2).
+    /// `writtenAtNanos` is the uptime timestamp of the write, used to credit elapsed load time against
+    /// `.brief` Stage 1 grace.
+    struct PreWriteRecord: Equatable {
+        let armGeneration: Int
+        let relation: PanelRateRelation
+        let switchInFlight: Bool
+        let writtenAtNanos: UInt64
+    }
+
+    private var preWriteRelation: PreWriteRecord?
+
+    var preWriteRecordForTesting: PreWriteRecord? {
+        get { preWriteRelation }
+        set { preWriteRelation = newValue }
+    }
+    /// AE#950: which load the running pre-write reading belongs to (`beginPreWriteCadence`).
+    private var preWriteCadenceToken = 0
 
     /// The arm generation whose record has been spent. Only a gate that ends the load's wait spends it, so
     /// both gates of one load see the same evidence while a later, unarmed gate sees none
@@ -70,8 +125,14 @@ final class DisplayCriteriaController {
 
     /// #133 pure decision: skip only when we previously applied (`didApply`) exactly these criteria and have
     /// not reset since. Otherwise write, returning whether a dynamic-range switch is expected (HDR) or not (SDR).
-    nonisolated static func applyOutcome(didApply: Bool, last: AppliedCriteria?, target: AppliedCriteria) -> ApplyResult {
-        if didApply, last == target { return .unchanged }
+    ///
+    /// AE#678: `managerHoldsCriteria` is the display manager's own answer. A host that wrote
+    /// `preferredDisplayCriteria = nil` itself (leaving full screen for a preview) leaves `lastApplied`
+    /// describing criteria the panel no longer has, and the skip then kept the UI mode on a channel that
+    /// needed its frame rate.
+    nonisolated static func applyOutcome(didApply: Bool, last: AppliedCriteria?, target: AppliedCriteria,
+                                         managerHoldsCriteria: Bool = true) -> ApplyResult {
+        if didApply, managerHoldsCriteria, last == target { return .unchanged }
         return target.isHDR ? .willSwitch : .applied
     }
 
@@ -107,6 +168,24 @@ final class DisplayCriteriaController {
         }
     }
 
+    /// Remaining Stage 1 start grace at gate entry when the engine wrote criteria synchronously before load.
+    ///
+    /// Only `.brief` with `creditElapsedSinceWrite == true` and a matching write timestamp receives credit.
+    /// `.skip`, `.full`, AVKit sole-writer sessions, and host-owned writes keep `startGrace.budgetMs`
+    /// unchanged. Clock skew (`gateEntryNanos < writtenAtNanos`) clamps elapsed time to 0 via `elapsedMs`.
+    nonisolated static func effectiveStartGraceMs(
+        startGrace: StartGrace,
+        creditElapsedSinceWrite: Bool,
+        writtenAtNanos: UInt64?,
+        gateEntryNanos: UInt64
+    ) -> Int {
+        guard startGrace == .brief, creditElapsedSinceWrite, let writtenAtNanos else {
+            return startGrace.budgetMs
+        }
+        let elapsed = elapsedMs(fromNanos: writtenAtNanos, toNanos: gateEntryNanos)
+        return max(0, startGrace.budgetMs - elapsed)
+    }
+
     /// Stage 2's ceiling: long enough that an unobservable DV switch does not gate the first frame the way
     /// the old fixed 5 s poll did, short enough to stay a startup cost.
     ///
@@ -120,9 +199,9 @@ final class DisplayCriteriaController {
     ///     cap 4000: pre-flight ends +2892 on the notification, load ~850 ms, play() at ~+3740
     ///
     /// The "corrected" cap costs a full load's worth of startup, ~820 ms here, because the load is serialised
-    /// behind the wait. The way to spend that time properly is to load *during* the switch rather than to
-    /// pick a cap that overlaps them by accident (AE#348); until then this number is doing two jobs and only
-    /// one of them is written on it.
+    /// behind the wait. A VOD load no longer is: since AE#348 the segment production runs during the switch
+    /// and only the routing read waits for this gate (`preflightGateRunsBesideLoad`). Live still loads
+    /// behind it, so for live this number is still doing both jobs.
     nonisolated static let stage2CapMs = 2000
 
     /// What the settle wait is allowed to cost, decided by what else is waiting on it.
@@ -154,6 +233,40 @@ final class DisplayCriteriaController {
     nonisolated static func settleCapMs(cap: SettleCap, startRecorded: Bool) -> Int {
         guard cap == .awaitObservedEnd, startRecorded else { return stage2CapMs }
         return observedEndCapMs
+    }
+
+    /// The observed-end wait left for one armed switch, shared by every gate that waits on it.
+    struct ObservedEndBudget: Equatable {
+        let armGeneration: Int
+        let deadlineNanos: UInt64
+    }
+
+    /// DEC-105: `observedEndCapMs` is one budget per armed switch, not per gate. The #667 wait leaves the
+    /// record unspent for the play gate, so on a panel whose end is never announced (or whose in-progress
+    /// flag sticks) both read the same `.running`, and each used to spend the whole cap on one switch.
+    /// The first gate to wait sets the deadline; a later gate on the same arm gets what is left of it.
+    nonisolated static func observedEndCap(settleCap: SettleCap, startRecorded: Bool, armGeneration: Int,
+                                           nowNanos: UInt64, budget: ObservedEndBudget?)
+        -> (capMs: Int, budget: ObservedEndBudget?) {
+        let capMs = settleCapMs(cap: settleCap, startRecorded: startRecorded)
+        guard capMs == observedEndCapMs, armGeneration != 0 else { return (capMs, budget) }
+        if let budget, budget.armGeneration == armGeneration {
+            return (min(capMs, elapsedMs(fromNanos: nowNanos, toNanos: budget.deadlineNanos)), budget)
+        }
+        let deadline = nowNanos &+ UInt64(capMs) * 1_000_000
+        return (capMs, ObservedEndBudget(armGeneration: armGeneration, deadlineNanos: deadline))
+    }
+
+    /// Audit LIF-106: one poll of a switch wait. False once the load waiting on it is gone: its task
+    /// was cancelled (a cancelled `Task.sleep` returns at once, so the `try?` these loops used turned
+    /// them into a hot spin on the main actor until the cap) or a newer load or stop superseded it.
+    static func gateTick(milliseconds: Int, isCurrent: () -> Bool) async -> Bool {
+        do {
+            try await Task.sleep(for: .milliseconds(milliseconds))
+        } catch {
+            return false
+        }
+        return isCurrent()
     }
 
     /// Both stages spend a deadline, not a poll count. `n` sleeps of `m` ms is only `n * m` on an idle
@@ -246,17 +359,26 @@ final class DisplayCriteriaController {
     /// from the same `UIScreen`. That is not a sampling-time problem, it is a property tvOS does not
     /// maintain. There is no mode read-back; do not go looking for one here again (Sodalite#49).
     ///
-    /// The residual risk is the reverse: Match Dynamic Range switched off in Settings after a proven session,
-    /// without the app being killed. That offers one master to an SDR panel, which the reactive master-to-media
-    /// fallback (#98) and the startup-readiness gate (#35) already recover from. Trading a rare, self-healing
+    /// The residual risk is the reverse: the output configuration changed after a proven session without the
+    /// app leaving the foreground (Settings itself is only reachable by leaving, which clears the proof). That
+    /// offers one master to an SDR panel, which the reactive master-to-media fallback (#98) and the
+    /// startup-readiness gate (#35) already recover from, and the refusal clears the proof. Trading a rare, self-healing
     /// fallback for a silent permanent HDR loss on every replay is the point of this function.
+    ///
+    /// `matchingDisabled` is the one case where the proof counts without an HDR write. With Match Content
+    /// off nobody can switch the panel, neither the engine nor an AVKit sole writer, so it stays in the
+    /// output mode the user parked it in, and the proof (an accepted HDR master, typically) describes
+    /// exactly that mode. Changing it goes through Settings, which means leaving the app, which clears the
+    /// proof. AE#887: without this a live channel after a proven VOD title, both on a box parked in 4K HDR, was
+    /// labelled SDR for its whole length, because the skipped write left the attribution `.hostDriven`.
     nonisolated static func panelPresentsHDR(
         headroomAboveOne: Bool,
         attribution: CriteriaAttribution,
+        matchingDisabled: Bool,
         panelProvenToEngageHDR: Bool
     ) -> Bool {
         if headroomAboveOne { return true }
-        return attribution == .engineHDR && panelProvenToEngageHDR
+        return (attribution == .engineHDR || matchingDisabled) && panelProvenToEngageHDR
     }
 
     nonisolated static func criteriaAttribution(didApply: Bool, lastCriteriaWasHDR: Bool) -> CriteriaAttribution {
@@ -370,6 +492,44 @@ final class DisplayCriteriaController {
         return isFirstPoll ? .preGate : .inGateFlagOnly
     }
 
+    /// Outcome of one Stage 1 poll.
+    enum Stage1PollVerdict: Equatable {
+        /// Mode-switch end or allowed EDR headroom settled the gate during Stage 1.
+        case settled
+        /// A switch start was observed; hand off to Stage 2 with this signal.
+        case started(StartSignal)
+        /// Nothing observed yet and Stage 1 budget remains; sleep one poll tick and check again.
+        case pollAgain
+        /// Nothing observed and Stage 1 budget is spent; exit Stage 1 without sleeping further.
+        case noSwitch
+    }
+
+    /// Pure Stage 1 per-poll decision.
+    ///
+    /// Stage 1 always runs one immediate poll on gate entry (`isFirstPoll == true`), even when
+    /// `budgetMs == 0` because elapsed-time credit already exhausted `.brief`. An active
+    /// `isDisplayModeSwitchInProgress == true` on entry still classifies as `.preGate` and enters Stage 2,
+    /// while an idle panel returns `.noSwitch` with zero sleep ticks.
+    nonisolated static func stage1PollVerdict(
+        isFirstPoll: Bool,
+        hasNewEnd: Bool,
+        headroomSettles: Bool,
+        startNotificationFired: Bool,
+        switchInProgress: Bool,
+        elapsedMs: Int,
+        budgetMs: Int
+    ) -> Stage1PollVerdict {
+        if hasNewEnd || headroomSettles { return .settled }
+        if let signal = classifyStart(
+            isFirstPoll: isFirstPoll,
+            startNotificationFired: startNotificationFired,
+            switchInProgress: switchInProgress
+        ) {
+            return .started(signal)
+        }
+        return isBudgetSpent(elapsedMs: elapsedMs, budgetMs: budgetMs) ? .noSwitch : .pollAgain
+    }
+
     /// What the observation already knows when the gate opens (#339). The observers are armed at the
     /// criteria write, so a switch that started, or started and finished, while the item was being built is
     /// knowable here instead of having to be inferred from a flag inside Stage 1.
@@ -380,6 +540,11 @@ final class DisplayCriteriaController {
         /// A start was recorded and no end followed it. Stage 1 has nothing left to discover, so the gate
         /// goes straight to waiting the end out.
         case running(startBeforeGateMs: Int)
+        /// AE#1067: start and end both recorded, but the in-progress flag still reads true. The flag may veto
+        /// a settle, so this is not `.settled`, but it is not a running switch either: the only end that
+        /// switch will post is already on the record. What can still come is a follow-on switch, and that
+        /// announces itself with a new start.
+        case endedFlagStillSet(startBeforeGateMs: Int, switchMs: Int)
         /// Nothing usable recorded since the write.
         case none
     }
@@ -520,10 +685,21 @@ final class DisplayCriteriaController {
     /// frozen picture on a panel that was demonstrably presenting throughout. The `mode check (native)`
     /// line a few seconds later is the witness for the residue: it reads the panel again, so a switch
     /// that did arrive late is visible in the same capture rather than assumed away.
+    ///
+    /// AE#950 narrows both readings to a panel that did not have to change rate. When the panel read
+    /// something else just before the write (`preWrite` is `.different`), the display link reports the new
+    /// cadence as soon as the compositor runs at it, well before the HDMI sink has re-locked: on an LG C2
+    /// the gate released 50 to 135 ms after the switch started, tvOS reports such switches ending after
+    /// ~2.5 s, and half the starts flashed pink noise over the black in between. A reading reached by
+    /// switching says only that the switch began, so that write waits for the end, the in-progress flag or
+    /// the cap, as an HDR write does. The #449 panel read the requested rate before the write, which keeps
+    /// its fast exit; a missing pre-write reading changes nothing.
     nonisolated static func rateOnlySwitchIsSettled(attribution: CriteriaAttribution,
                                                     relation: PanelRateRelation,
-                                                    heldForMs: Int) -> Bool {
+                                                    heldForMs: Int,
+                                                    preWrite: PanelRateRelation? = nil) -> Bool {
         guard attribution == .engineRateOnly else { return false }
+        if case .different = preWrite { return false }
         switch relation {
         case .exact: return true
         case .multiple: return heldForMs >= panelMultipleDwellMs
@@ -538,6 +714,16 @@ final class DisplayCriteriaController {
     /// (23.976 Hz, 41.7 ms), so a blank cannot hide inside it. Against the 2 s cap it returns 85% of the
     /// wait; against a switch that begins after it, nothing was protecting that case anyway.
     nonisolated static let panelMultipleDwellMs = 300
+
+    /// AE#950 round 2: does the first end this gate sees belong to a switch that was already running when
+    /// the criteria were written? A restart within ~2 s of `stop()` writes while the reset's switch back to
+    /// the home rate is in flight, records no start notification of its own, and the reset's end used to
+    /// settle the gate with the panel still at 50 Hz (LG C3, four of four such restarts). Such an end is the
+    /// old switch's; the write's own switch comes after it.
+    nonisolated static func endBelongsToInFlightSwitch(switchInFlightAtWrite: Bool,
+                                                       startNotifiedSinceWrite: Bool) -> Bool {
+        switchInFlightAtWrite && !startNotifiedSinceWrite
+    }
 
     /// An unbroken run of the same panel reading, in Stage 2 milliseconds.
     struct PanelCadenceRun: Equatable {
@@ -630,11 +816,38 @@ final class DisplayCriteriaController {
                                            switchInProgress: Bool) -> ObservedSwitch {
         guard let started = startedAtNanos else { return .none }
         let startBeforeGateMs = elapsedMs(fromNanos: started, toNanos: gateEntryNanos)
-        if let ended = endedAtNanos, ended >= started, !switchInProgress {
-            return .settled(startBeforeGateMs: startBeforeGateMs,
-                            switchMs: elapsedMs(fromNanos: started, toNanos: ended))
+        if let ended = endedAtNanos, ended >= started {
+            let switchMs = elapsedMs(fromNanos: started, toNanos: ended)
+            return switchInProgress
+                ? .endedFlagStillSet(startBeforeGateMs: startBeforeGateMs, switchMs: switchMs)
+                : .settled(startBeforeGateMs: startBeforeGateMs, switchMs: switchMs)
         }
         return .running(startBeforeGateMs: startBeforeGateMs)
+    }
+
+    /// AE#1067: how long after the recorded end a gate that found `.endedFlagStillSet` watches for a
+    /// follow-on switch. Timed from the end, not from gate entry: a follow-on start comes right after the end
+    /// it follows, so a gate that opens late on a long item build owes it nothing extra. The same
+    /// second Stage 1 gives an inbound dynamic-range switch (`StartGrace.full`). On the reporter's Apple TV
+    /// 4K (3rd gen, tvOS 27.2.1) the flag stayed set for 8 s after modeSwitchEnd with the panel idle, so
+    /// waiting for the flag is not an option.
+    nonisolated static let endedSwitchFlagGraceMs = 1000
+
+    enum EndedSwitchFlagVerdict: Equatable {
+        /// A new start arrived: a second switch is running, wait for its end.
+        case followOnStart
+        /// The flag cleared: the switch on the record was the last one.
+        case flagCleared
+        /// Neither within the grace: the flag is stuck, the switch on the record was the last one.
+        case graceSpent
+    }
+
+    /// One poll of the follow-on watch, `nil` while it keeps watching.
+    nonisolated static func endedSwitchFlagWatch(elapsedMs: Int, newStart: Bool,
+                                                 switchInProgress: Bool) -> EndedSwitchFlagVerdict? {
+        if newStart { return .followOnStart }
+        if !switchInProgress { return .flagCleared }
+        return elapsedMs >= endedSwitchFlagGraceMs ? .graceSpent : nil
     }
 
     /// The numbers a settle log needs to be usable: when the switch started relative to the gate, how long
@@ -709,8 +922,10 @@ final class DisplayCriteriaController {
         // Reset up front so a skipped apply (Match Content off, no window)
         // can't leave a prior HDR session's flag for waitForSwitch to read.
         lastCriteriaWasHDR = false
+        defer { endPreWriteCadence() }
 
         guard let window = resolveWindow() else {
+            preWriteRelation = nil
             EngineLog.emit("[DisplayCriteria] skipped: no window", category: .engine)
             return .applied
         }
@@ -722,6 +937,7 @@ final class DisplayCriteriaController {
 
         // isDisplayCriteriaMatchingEnabled covers both Match Dynamic Range and Match Frame Rate; tvOS picks the applicable dimension internally.
         guard displayManager.isDisplayCriteriaMatchingEnabled else {
+            preWriteRelation = nil
             EngineLog.emit("[DisplayCriteria] skipped: Match Content disabled (both Dynamic Range AND Frame Rate off)", category: .engine)
             return .applied
         }
@@ -758,7 +974,15 @@ final class DisplayCriteriaController {
                 category: .engine
             )
         }
-        if case .unchanged = Self.applyOutcome(didApply: didApply, last: lastApplied, target: target) {
+        let managerHoldsCriteria = displayManager.preferredDisplayCriteria != nil
+        if didApply, !managerHoldsCriteria {
+            EngineLog.emit(
+                "[DisplayCriteria] criteria were cleared outside the engine since its last SET; writing again",
+                category: .engine
+            )
+        }
+        if case .unchanged = Self.applyOutcome(didApply: didApply, last: lastApplied, target: target,
+                                               managerHoldsCriteria: managerHoldsCriteria) {
             // Keep lastCriteriaWasHDR consistent with the still-active criteria for any waitForSwitch classification.
             lastCriteriaWasHDR = isHDR
             EngineLog.emit(
@@ -787,28 +1011,47 @@ final class DisplayCriteriaController {
             extensions: extensions,
             formatDescriptionOut: &formatDesc
         )
-        guard let desc = formatDesc else { return .applied }
+        guard let desc = formatDesc else {
+            preWriteRelation = nil
+            return .applied
+        }
 
         // Always pass the real rate; tvOS uses it when Match Frame Rate is on, ignores it otherwise (dynamic-range switch still fires).
         let criteria = AVDisplayCriteria(refreshRate: effectiveRate, formatDescription: desc)
+        // AE#950: read before the write, which is what makes the reading say where the panel came from.
+        let preWrite = Self.panelRateRelation(
+            requestedRate: effectiveRate,
+            panelNominalRate: preWriteCadence?.nominalRateNow(freshWithinMs: Self.panelCadenceFreshnessMs))
         // #339: arm before the write. The switch this triggers can start and finish while the AVPlayerItem
         // is being built, and observers registered at gate entry miss both notifications; that is why two of
         // three device runs in Sodalite#49 never saw an end for a switch that was already over.
+        let switchInFlight = displayManager.isDisplayModeSwitchInProgress
         observation.arm()
         displayManager.preferredDisplayCriteria = criteria
+        let writtenAtNanos = DispatchTime.now().uptimeNanoseconds
+        preWriteRelation = PreWriteRecord(
+            armGeneration: observation.snapshot().generation,
+            relation: preWrite,
+            switchInFlight: switchInFlight,
+            writtenAtNanos: writtenAtNanos
+        )
         didApply = true
         lastCriteriaWasHDR = isHDR
         lastApplied = target
+        writtenWindow = ObjectIdentifier(window)
 
         EngineLog.emit(
             "[DisplayCriteria] SET: format=\(format) codec=\(fourccString(codecType)) "
             + "rate=\(frameRate.map { String(format: "%.3f", $0) } ?? "default(24)") "
-            + "extensions=\(extensions != nil ? "HDR" : "none")",
+            + "extensions=\(extensions != nil ? "HDR" : "none") "
+            + "before write: \(preWrite.logDescription)\(switchInFlight ? ", a switch already in flight" : ""); "
+            + Self.windowDescription(window),
             category: .engine
         )
         // SDR rate-only switches are sub-second; only HDR criteria need the waitForSwitch delay.
         return isHDR ? .willSwitch : .applied
         #else
+        preWriteRelation = nil
         return .applied
         #endif
     }
@@ -823,6 +1066,98 @@ final class DisplayCriteriaController {
         #if os(tvOS)
         guard resolveWindow() != nil else { return }
         observation.arm()
+        #endif
+    }
+
+    /// AE#950: start reading the panel's cadence ahead of a criteria write the engine is about to make, so
+    /// `apply()` can tell a panel already at the requested rate from one that has to switch to it. Called
+    /// at the start of a load, before the probe whose result decides the rate: a display link needs a tick
+    /// before it says anything, and the write itself follows the probe without a pause. `apply()` stops it.
+    ///
+    /// Returns the token the load hands back to `endPreWriteCadence(token:)`. A newer load replaces the
+    /// reading of one it superseded, so the older load's exit cannot stop the reading the newer one needs.
+    @discardableResult
+    func beginPreWriteCadence() -> Int {
+        preWriteCadenceToken &+= 1
+        #if os(tvOS)
+        preWriteCadence?.invalidate()
+        preWriteCadence = nil
+        if let window = resolveWindow() {
+            let sampler = DisplayLinkSampler()
+            sampler.start(screen: window.screen)
+            preWriteCadence = sampler
+        }
+        #endif
+        return preWriteCadenceToken
+    }
+
+    /// Stop the pre-write reading. Idempotent. A load calls it with its token on every exit, so one that
+    /// never writes criteria (audio only, a host that owns them) does not leave it running; `apply()`
+    /// calls it without one, because the write is what the reading was for.
+    func endPreWriteCadence(token: Int? = nil) {
+        if let token, token != preWriteCadenceToken { return }
+        #if os(tvOS)
+        preWriteCadence?.invalidate()
+        preWriteCadence = nil
+        #endif
+    }
+
+    /// AE#667: whether a switch this load was armed for has been seen to start and not yet to end.
+    ///
+    /// Read from the notifications, not from `isDisplayModeSwitchInProgress` alone, because the flag is
+    /// documented as unreliable around a write and sticks `true` on panels whose DV switch never reports.
+    /// A switch nobody saw start answers false, so a caller waiting on this never waits for an end that
+    /// cannot be announced.
+    func observedSwitchIsRunning() -> Bool {
+        #if os(tvOS)
+        guard let window = resolveWindow() else { return false }
+        let snapshot = observation.snapshot()
+        guard Self.recordIsFreshEvidence(recordGeneration: snapshot.generation,
+                                         lastSpentGeneration: spentArmGeneration) else { return false }
+        let observed = Self.observedSwitch(
+            startedAtNanos: snapshot.startedAt,
+            endedAtNanos: snapshot.endedAt,
+            gateEntryNanos: DispatchTime.now().uptimeNanoseconds,
+            switchInProgress: window.avDisplayManager.isDisplayModeSwitchInProgress)
+        if case .running = observed { return true }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    #if os(tvOS)
+    /// AE#1067: the window the last SET went to. tvOS keeps criteria per window, and `resolveWindow()`
+    /// takes the first window of the first scene, so a host that adds a window can move it.
+    private var writtenWindow: ObjectIdentifier?
+
+    private static func windowDescription(_ window: UIWindow) -> String {
+        let count = window.windowScene?.windows.count ?? 0
+        return "window key=\(window.isKeyWindow ? "yes" : "no") (\(count) in its scene)"
+    }
+    #endif
+
+    /// AE#1067: whether the criteria the engine wrote are still on the display manager it reads, for a log
+    /// line at a refusal. A refusal with them gone is about whoever cleared them, not about the panel.
+    var criteriaHoldingDescription: String {
+        #if os(tvOS)
+        guard didApply else { return "engine wrote no criteria" }
+        guard let window = resolveWindow() else { return "no window" }
+        let held = window.avDisplayManager.preferredDisplayCriteria != nil
+        let sameWindow = writtenWindow == ObjectIdentifier(window)
+        return "criteria still set=\(held ? "yes" : "no"), \(sameWindow ? "same window as the SET" : "NOT the window of the SET"), "
+            + Self.windowDescription(window)
+        #else
+        return "n/a"
+        #endif
+    }
+
+    /// AE#667: the system's in-progress flag, for a decision that may only be made more cautious by it.
+    var displayModeSwitchInProgress: Bool {
+        #if os(tvOS)
+        resolveWindow()?.avDisplayManager.isDisplayModeSwitchInProgress ?? false
+        #else
+        false
         #endif
     }
 
@@ -848,9 +1183,14 @@ final class DisplayCriteriaController {
     /// `consumesRecord: false` leaves the observation readable for the load's second gate. The pre-flight
     /// passes it: it waits an HDR switch out before the item is built, and the play gate that follows is
     /// entitled to the same start/end timestamps (#339).
+    ///
+    /// `isCurrent` answers whether the load this gate holds is still the engine's; the wait is abandoned
+    /// at the next tick once it is not, or once its task is cancelled (audit LIF-106).
     func waitForSwitch(startGrace: StartGrace = .full,
                        consumesRecord: Bool = true,
-                       settleCap: SettleCap = .standard) async {
+                       settleCap: SettleCap = .standard,
+                       creditElapsedSinceWrite: Bool = false,
+                       isCurrent: () -> Bool = { true }) async {
         #if os(tvOS)
         guard startGrace != .skip else { return }
         guard let window = resolveWindow() else { return }
@@ -890,14 +1230,18 @@ final class DisplayCriteriaController {
         // What the observation armed at the criteria write already knows (#339). Everything the stages read
         // from here on is measured against this snapshot, so an end belonging to an older switch (the reset
         // a sole-writer load performs can produce one) cannot settle a gate waiting on a newer one.
-        let gateSnapshot = observation.snapshot()
+        var gateSnapshot = observation.snapshot()
         var startSignal = StartSignal.none
         var stage1Ms = 0
         var preGateStartMs: Int?
+        // AE#950: where the panel came from, for the write this gate is settling and no other.
+        let writeRecord = preWriteRelation.flatMap { $0.armGeneration == gateSnapshot.generation ? $0 : nil }
+        let preWrite = writeRecord?.relation
 
+        let freshRecord = Self.recordIsFreshEvidence(recordGeneration: gateSnapshot.generation,
+                                                     lastSpentGeneration: spentArmGeneration)
         let observed: ObservedSwitch
-        if Self.recordIsFreshEvidence(recordGeneration: gateSnapshot.generation,
-                                      lastSpentGeneration: spentArmGeneration) {
+        if freshRecord {
             observed = Self.observedSwitch(
                 startedAtNanos: gateSnapshot.startedAt,
                 endedAtNanos: gateSnapshot.endedAt,
@@ -918,8 +1262,88 @@ final class DisplayCriteriaController {
             // Start already recorded: Stage 1 has nothing to discover, only the end is still open.
             startSignal = .preGateObserved
             preGateStartMs = before
+        case .endedFlagStillSet(let before, let measured):
+            // AE#1067: Stage 2 would wait for a new end, and the switch on the record has posted its end
+            // already. Watch for a follow-on start instead; only that one has an end still to come.
+            let watchEntry = DispatchTime.now()
+            let watchFrom = gateSnapshot.endedAt ?? watchEntry.uptimeNanoseconds
+            let suffix = Self.timingSuffix(startSignal: .preGateObserved, stage1Ms: 0, totalMs: 0,
+                                           startBeforeGateMs: before, switchMs: measured)
+            while true {
+                let verdict = Self.endedSwitchFlagWatch(
+                    elapsedMs: Self.elapsedMs(fromNanos: watchFrom, toNanos: DispatchTime.now().uptimeNanoseconds),
+                    newStart: observation.hasNewStart(since: gateSnapshot),
+                    switchInProgress: displayManager.isDisplayModeSwitchInProgress)
+                switch verdict {
+                case .followOnStart:
+                    EngineLog.emit("[DisplayCriteria] #1067: a follow-on switch started \(Self.elapsedMs(since: watchEntry))ms after the gate opened on an ended one (\(suffix)); waiting for its end", category: .engine)
+                case .flagCleared:
+                    EngineLog.emit("[DisplayCriteria] switch settled before the gate opened (\(suffix)); the in-progress flag cleared after \(Self.elapsedMs(since: entry))ms", category: .engine)
+                    return
+                case .graceSpent:
+                    EngineLog.emit("[DisplayCriteria] #1067: switch ended before the gate opened (\(suffix)) and the in-progress flag still reads true after \(Self.elapsedMs(since: entry))ms with no new start; the flag is stuck, proceeding", category: .engine)
+                    return
+                case nil:
+                    guard await Self.gateTick(milliseconds: 20, isCurrent: isCurrent) else {
+                        EngineLog.emit("[DisplayCriteria] gate abandoned while watching for a follow-on switch after \(Self.elapsedMs(since: entry))ms: the load it held was cancelled or superseded", category: .engine)
+                        return
+                    }
+                    continue
+                }
+                break
+            }
+            // The follow-on start is new against the snapshot, so its end will be too.
+            startSignal = .inGate
+            stage1Ms = Self.elapsedMs(since: entry)
         case .none:
             break
+        }
+
+        // AE#950 round 2: a switch was already running when the criteria were written (the reset of a stop a
+        // second or two earlier) and this write has announced no start of its own. That switch's end is not
+        // this write's: wait it out, take it off the record, and give the write's own switch the full start
+        // grace, because it can only begin once the old one is done.
+        var stage1Entry = entry
+        var stage1BudgetMs = Self.effectiveStartGraceMs(
+            startGrace: startGrace,
+            creditElapsedSinceWrite: creditElapsedSinceWrite,
+            writtenAtNanos: freshRecord ? writeRecord?.writtenAtNanos : nil,
+            gateEntryNanos: entry.uptimeNanoseconds)
+        if case .none = observed,
+           Self.endBelongsToInFlightSwitch(switchInFlightAtWrite: freshRecord && writeRecord?.switchInFlight == true,
+                                           startNotifiedSinceWrite: gateSnapshot.startCount > 0) {
+            let stage0Entry = DispatchTime.now()
+            var outcome = "ended before the gate opened"
+            if gateSnapshot.endCount == 0 {
+                outcome = "did not end within \(Self.stage2CapMs)ms"
+                while !Self.isBudgetSpent(elapsedMs: Self.elapsedMs(since: stage0Entry), budgetMs: Self.stage2CapMs) {
+                    if observation.hasNewStart(since: gateSnapshot) {
+                        outcome = "was followed by this write's own start after \(Self.elapsedMs(since: stage0Entry))ms"
+                        break
+                    }
+                    if observation.hasNewEnd(since: gateSnapshot) {
+                        outcome = "ended via modeSwitchEnd after \(Self.elapsedMs(since: stage0Entry))ms"
+                        break
+                    }
+                    if !displayManager.isDisplayModeSwitchInProgress {
+                        outcome = "ended (in-progress flag cleared) after \(Self.elapsedMs(since: stage0Entry))ms"
+                        break
+                    }
+                    guard await Self.gateTick(milliseconds: 20, isCurrent: isCurrent) else {
+                        EngineLog.emit("[DisplayCriteria] gate abandoned while the switch in flight at the write ran out after \(Self.elapsedMs(since: entry))ms: the load it held was cancelled or superseded", category: .engine)
+                        return
+                    }
+                }
+            }
+            // Only the end count moves: a start that arrived in the same tick is this write's and must stay new.
+            let now = observation.snapshot()
+            gateSnapshot = SwitchObservation.Snapshot(
+                startedAt: gateSnapshot.startedAt, endedAt: now.endedAt,
+                startCount: gateSnapshot.startCount, endCount: now.endCount,
+                generation: gateSnapshot.generation)
+            stage1Entry = DispatchTime.now()
+            stage1BudgetMs = max(startGrace.budgetMs, StartGrace.full.budgetMs)
+            EngineLog.emit("[DisplayCriteria] #950: a switch was in flight at the write and this write had no start of its own; that switch \(outcome) (\(panelRelation().logDescription)), so its end does not settle this gate, and this write's own switch gets \(stage1BudgetMs)ms to start", category: .engine)
         }
 
         // Stage 1: `startGrace` for the switch to actually start. The handshake
@@ -937,24 +1361,37 @@ final class DisplayCriteriaController {
         // notification rather than standing in for one.
         if startSignal == .none {
             var isFirstPoll = true
-            while !Self.isBudgetSpent(elapsedMs: Self.elapsedMs(since: entry), budgetMs: startGrace.budgetMs) {
+            stage1: while true {
+                let switchInProgress = displayManager.isDisplayModeSwitchInProgress
+                let hasNewStart = observation.hasNewStart(since: gateSnapshot)
                 let headroomSettles = observeHeadroom(screen)
                     && Self.startPhaseHeadroomSettles(
-                        startRecorded: gateSnapshot.startedAt != nil || observation.hasNewStart(since: gateSnapshot),
-                        switchInProgress: displayManager.isDisplayModeSwitchInProgress)
-                if observation.hasNewEnd(since: gateSnapshot) || headroomSettles {
+                        startRecorded: gateSnapshot.startedAt != nil || hasNewStart,
+                        switchInProgress: switchInProgress)
+                switch Self.stage1PollVerdict(
+                    isFirstPoll: isFirstPoll,
+                    hasNewEnd: observation.hasNewEnd(since: gateSnapshot),
+                    headroomSettles: headroomSettles,
+                    startNotificationFired: hasNewStart,
+                    switchInProgress: switchInProgress,
+                    elapsedMs: Self.elapsedMs(since: stage1Entry),
+                    budgetMs: stage1BudgetMs
+                ) {
+                case .settled:
                     EngineLog.emit("[DisplayCriteria] settled during start phase (after \(Self.elapsedMs(since: entry))ms, EDR headroom \(String(format: "%.2f", screen.currentEDRHeadroom)))", category: .engine)
                     return
-                }
-                if let signal = Self.classifyStart(
-                    isFirstPoll: isFirstPoll,
-                    startNotificationFired: observation.hasNewStart(since: gateSnapshot),
-                    switchInProgress: displayManager.isDisplayModeSwitchInProgress) {
+                case .started(let signal):
                     startSignal = signal
-                    break
+                    break stage1
+                case .pollAgain:
+                    isFirstPoll = false
+                    guard await Self.gateTick(milliseconds: 10, isCurrent: isCurrent) else {
+                        EngineLog.emit("[DisplayCriteria] gate abandoned in the start phase after \(Self.elapsedMs(since: entry))ms: the load it held was cancelled or superseded", category: .engine)
+                        return
+                    }
+                case .noSwitch:
+                    break stage1
                 }
-                isFirstPoll = false
-                try? await Task.sleep(for: .milliseconds(10))
             }
             // Time spent, not the budget: the polls carry scheduler overhead, and everything downstream is
             // reported relative to this (#49).
@@ -962,7 +1399,7 @@ final class DisplayCriteriaController {
             if startSignal == .none {
                 // No switch started within the grace: panel already satisfies the criteria
                 // or the setter was a no-op. Don't block; AVPlayer tonemaps or errors for real.
-                EngineLog.emit("[DisplayCriteria] no switch started (EDR headroom \(String(format: "%.2f", screen.currentEDRHeadroom)) after \(stage1Ms)ms, budget \(startGrace.budgetMs)ms); proceeding", category: .engine)
+                EngineLog.emit("[DisplayCriteria] no switch started (EDR headroom \(String(format: "%.2f", screen.currentEDRHeadroom)) after \(stage1Ms)ms, budget \(stage1BudgetMs)ms); proceeding", category: .engine)
                 return
             }
         }
@@ -973,10 +1410,15 @@ final class DisplayCriteriaController {
         // switch is unobservable to the app can't gate the first frame the way the
         // old fixed 5s poll did.
         // What this gate may spend waiting for the end, given who is waiting on it (`settleCapMs`).
-        let capMs = Self.settleCapMs(
-            cap: settleCap,
-            startRecorded: gateSnapshot.startedAt != nil || observation.hasNewStart(since: gateSnapshot))
         let stage2Entry = DispatchTime.now()
+        let cap = Self.observedEndCap(
+            settleCap: settleCap,
+            startRecorded: gateSnapshot.startedAt != nil || observation.hasNewStart(since: gateSnapshot),
+            armGeneration: gateSnapshot.generation,
+            nowNanos: stage2Entry.uptimeNanoseconds,
+            budget: observedEndBudget)
+        observedEndBudget = cap.budget
+        let capMs = cap.capMs
         func timing() -> String {
             // The panel's own switch duration whenever both notifications were seen. This is the number the
             // `.brief` premise ("engine rate-only writes settle sub-second") has never been checked against
@@ -993,8 +1435,12 @@ final class DisplayCriteriaController {
         // #449 round 2: the unbroken run of the same panel reading, so a cadence that only settles a
         // multiple after a dwell can be asked how long it has actually held it.
         var cadenceHistory = PanelCadenceHistory()
+        var reportedSwitchedReading = false
         while !Self.isBudgetSpent(elapsedMs: Self.elapsedMs(since: stage2Entry), budgetMs: capMs) {
-            try? await Task.sleep(for: .milliseconds(50))
+            guard await Self.gateTick(milliseconds: 50, isCurrent: isCurrent) else {
+                EngineLog.emit("[DisplayCriteria] gate abandoned while waiting for the end (\(timing())): the load it held was cancelled or superseded", category: .engine)
+                return
+            }
             let stage2Ms = Self.elapsedMs(since: stage2Entry)
             let relation = panelRelation()
             cadenceHistory = Self.extendCadenceHistory(cadenceHistory, relation: relation, nowMs: stage2Ms)
@@ -1007,9 +1453,17 @@ final class DisplayCriteriaController {
             // the notifications never finish reporting has nothing left to do. Named with the cap it did
             // not spend, because that is the number the fix has to be verified against, and with the dwell
             // where one was required, because a multiple settles on having HELD the reading.
+            let attribution = Self.criteriaAttribution(didApply: didApply, lastCriteriaWasHDR: lastCriteriaWasHDR)
+            if !reportedSwitchedReading, attribution == .engineRateOnly, let preWrite,
+               Self.rateOnlySwitchIsSettled(attribution: attribution, relation: relation, heldForMs: heldMs),
+               !Self.rateOnlySwitchIsSettled(attribution: attribution, relation: relation, heldForMs: heldMs,
+                                             preWrite: preWrite) {
+                reportedSwitchedReading = true
+                EngineLog.emit("[DisplayCriteria] #950: \(relation.logDescription) after \(stage2Ms)ms of the wait, but before the write it read \(preWrite.logDescription); the panel switched to it and the sink may still be re-locking, so waiting for the end", category: .engine)
+            }
             if Self.rateOnlySwitchIsSettled(
-                attribution: Self.criteriaAttribution(didApply: didApply, lastCriteriaWasHDR: lastCriteriaWasHDR),
-                relation: relation, heldForMs: heldMs) {
+                attribution: attribution,
+                relation: relation, heldForMs: heldMs, preWrite: preWrite) {
                 let dwell: String = {
                     guard case .multiple = relation else { return "" }
                     return ", held unbroken for \(heldMs)ms"
@@ -1066,7 +1520,12 @@ final class DisplayCriteriaController {
             // "Unobservable DV panel" was the blanket reading here, but a panel that was already in HDR
             // when the criteria were re-written produces the same silence: no transition, so no headroom
             // rise and no end within the cap. The proof separates the two.
-            EngineLog.emit(panelProvenToEngageHDR
+            // AE#348: the proof says the panel CAN engage HDR, not that it already has. Once this gate saw
+            // the switch start, the panel is mid-switch at the cap, and its end is still to come.
+            let startRecorded = gateSnapshot.startedAt != nil || observation.hasNewStart(since: gateSnapshot)
+            EngineLog.emit(startRecorded
+                ? "[DisplayCriteria] proceed after cap (\(timing()); engine HDR criteria, switch started and not yet ended, panel still mid-switch; EDR headroom \(headroom))"
+                : panelProvenToEngageHDR
                 ? "[DisplayCriteria] proceed after cap (\(timing()); engine HDR criteria on a panel proven to engage HDR, so most likely already in the target mode; EDR headroom \(headroom))"
                 : "[DisplayCriteria] proceed after cap (\(timing()); engine HDR criteria, switch not observable, likely DV; EDR headroom \(headroom))",
                 category: .engine)
@@ -1097,6 +1556,18 @@ final class DisplayCriteriaController {
         #endif
     }
 
+    /// AE#1018: whether an HDR criteria write is expected to put the panel in HDR, before the switch has
+    /// answered. tvOS exposes one combined matching flag, so a rate-only setup reads true here too; the
+    /// display's refusal of the HDR master corrects that within the first second.
+    func hdrWriteExpectedToEngagePanel() -> Bool {
+        #if os(tvOS)
+        guard let window = resolveWindow() else { return false }
+        return window.avDisplayManager.isDisplayCriteriaMatchingEnabled && AVPlayer.eligibleForHDRPlayback
+        #else
+        return false
+        #endif
+    }
+
     /// Whether the panel presents this session in HDR, read after apply() + waitForSwitch() settle. A live
     /// headroom above 1.0 answers it; a decayed one is answered by `panelPresentsHDR` from what this display
     /// has already proven, because HDR video on the screen pulls the value down and a replay asks while the
@@ -1107,7 +1578,10 @@ final class DisplayCriteriaController {
         return Self.panelPresentsHDR(
             headroomAboveOne: observeHeadroom(window.screen),
             attribution: Self.criteriaAttribution(didApply: didApply, lastCriteriaWasHDR: lastCriteriaWasHDR),
-            panelProvenToEngageHDR: panelProvenToEngageHDR
+            matchingDisabled: !window.avDisplayManager.isDisplayCriteriaMatchingEnabled,
+            // A proof from an earlier session is about this display's HDR mode; a display that cannot
+            // play HDR now (another TV, HDR switched off) has nothing for it to vouch for.
+            panelProvenToEngageHDR: panelProvenToEngageHDR && AVPlayer.eligibleForHDRPlayback
         )
         #else
         return false
@@ -1173,6 +1647,27 @@ final class DisplayCriteriaController {
     }
     #endif
 
+    /// AE#459's other proof: AVFoundation accepted an HDR master, which a display presenting SDR refuses.
+    /// It answers the same question the headroom does, so it latches the same proof. Without it a display
+    /// whose headroom never moves (an Apple TV 4K 1st generation on tvOS 26.6 read 1.00 throughout HDR and
+    /// Dolby Vision playback) proves HDR only on the AVPlayer route, and every later session on a path with
+    /// no master to accept (the software host, the Dolby Vision FEL route) kept its SDR label.
+    func notePanelEngagedHDR(_ evidence: String) {
+        guard !panelProvenToEngageHDR else { return }
+        EngineLog.emit("[DisplayCriteria] panel proven to engage HDR (\(evidence)); later sessions trust an accepted HDR write even without a headroom reading", category: .engine)
+        panelProvenToEngageHDR = true
+    }
+
+    /// AE#588's rule applied to the proof: it describes an output configuration, which the user changes in
+    /// Settings (only reachable by leaving the app) or by swapping the TV, so leaving for the background
+    /// forgets it (observed process-wide, with or without an engine alive), and so does an HDR master the
+    /// display refused. The next HDR session on the AVPlayer route proves it again.
+    static func forgetPanelProof(_ reason: String) {
+        guard panelProvenToEngageHDRInProcess else { return }
+        panelProvenToEngageHDRInProcess = false
+        EngineLog.emit("[DisplayCriteria] \(reason) clears the panel's HDR proof; the next session asks the display again",
+                       category: .engine)
+    }
     /// Nil-out preferredDisplayCriteria to return the panel to default. No-op when apply() was never called this session (suppressed host) to avoid racing AVKit's in-flight criteria management.
     func reset() {
         #if os(tvOS)
@@ -1180,12 +1675,14 @@ final class DisplayCriteriaController {
         guard let window = resolveWindow() else {
             didApply = false
             lastApplied = nil
+            preWriteRelation = nil
             return
         }
         logPanelReadout("before reset", window: window)
         window.avDisplayManager.preferredDisplayCriteria = nil
         didApply = false
         lastApplied = nil   // #133: a RESET returns the panel to default; the next apply must re-establish it.
+        preWriteRelation = nil
         EngineLog.emit("[DisplayCriteria] RESET", category: .engine)
         #endif
     }

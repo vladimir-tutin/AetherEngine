@@ -158,9 +158,15 @@ struct AudioDeliveryClassificationTests {
     /// video-only, exactly like the loopback tail and just as silently.
     @Test("the software host separates an absent track from a decoder that would not open")
     func softwareHostSeparatesAbsentFromDropped() {
-        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: 1, decoderOpened: true) == .decoded)
-        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: 1, decoderOpened: false) == .droppedNoPipeline)
-        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: -1, decoderOpened: false) == .noAudioInSource)
+        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: 1, decoderOpened: true,
+                                                   sourceCarriesAudio: true) == .decoded)
+        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: 1, decoderOpened: false,
+                                                   sourceCarriesAudio: true) == .droppedNoPipeline)
+        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: -1, decoderOpened: false,
+                                                   sourceCarriesAudio: false) == .noAudioInSource)
+        // AE#641: a stream the pick passed over (empty parameters) is still the source's audio.
+        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: -1, decoderOpened: false,
+                                                   sourceCarriesAudio: true) == .droppedNoPipeline)
     }
 
     /// The label is the second half of the same lie: it was built from the probe's track list, so a
@@ -174,6 +180,39 @@ struct AudioDeliveryClassificationTests {
         #expect(AetherEngine.softwareAudioDecoderLabel(audioTracks: tracks, activeIndex: 1)
                 == "libavcodec AC3 → CoreAudio")
         #expect(AetherEngine.softwareAudioDecoderLabel(audioTracks: tracks, activeIndex: -1) == nil)
+    }
+
+    /// On a device the Dolby Vision FEL route's details read "libavcodec TRUEHD → CoreAudio" and
+    /// "Decoded" while the log said the TrueHD Atmos track went to the renderer as APAC 7.1.4.
+    @Test("the software host's Atmos routes report what reaches the renderer")
+    func atmosRoutesReportTheirDelivery() {
+        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: 1, decoderOpened: true,
+                                                   sourceCarriesAudio: true, route: .apac(.l714)) == .bridged)
+        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: 1, decoderOpened: true,
+                                                   sourceCarriesAudio: true, route: .compressedEAC3JOC) == .streamCopy)
+        #expect(SoftwarePlaybackHost.audioDelivery(resolvedAudioIndex: 1, decoderOpened: false,
+                                                   sourceCarriesAudio: true, route: .apac(.l714)) == .droppedNoPipeline)
+        let trueHD = [TrackInfo(id: 1, name: "English", codec: "truehd", language: "eng", channels: 8, isDefault: true)]
+        let dts = [TrackInfo(id: 1, name: "English", codec: "dts", language: "eng", channels: 8, isDefault: true)]
+        #expect(AetherEngine.softwareAudioDecoderLabel(audioTracks: trueHD, activeIndex: 1, route: .apac(.l714))
+                == "TRUEHD Atmos → APAC 7.1.4")
+        #expect(AetherEngine.softwareAudioDecoderLabel(audioTracks: dts, activeIndex: 1, route: .apac(.l916))
+                == "DTS:X → APAC 9.1.6")
+        #expect(AetherEngine.softwareAudioDecoderLabel(audioTracks: trueHD, activeIndex: 1)
+                == "libavcodec TRUEHD → CoreAudio")
+    }
+
+    /// AE#1027: the demuxer publishes the decoder name, `dca` for DTS, so a real DTS:X bed was
+    /// labelled "DCA Atmos → PCM 7.1.4". The test above only passed because it spelled the codec `dts`.
+    @Test("a DTS:X bed is named DTS:X under the decoder name the demuxer publishes")
+    func dtsxBedIsNamedUnderTheDecoderName() {
+        let dca = [TrackInfo(id: 1, name: "", codec: "dca", language: "eng", channels: 8, isDefault: true)]
+        #expect(AetherEngine.softwareAudioDecoderLabel(audioTracks: dca, activeIndex: 1, route: .pcmBed(.l714))
+                == "DTS:X → PCM 7.1.4")
+        #expect(AetherEngine.softwareAudioDecoderLabel(audioTracks: dca, activeIndex: 1, route: .apac(.l714))
+                == "DTS:X → APAC 7.1.4")
+        #expect(AetherEngine.softwareAudioDecoderLabel(audioTracks: dca, activeIndex: 1)
+                == "libavcodec DCA → CoreAudio")
     }
 }
 

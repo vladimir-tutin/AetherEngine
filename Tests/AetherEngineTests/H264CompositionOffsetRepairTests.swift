@@ -68,6 +68,40 @@ struct H264CompositionOffsetRepairTests {
         #expect(verdict(samples) == .inconclusive("decode ladder is not uniform"))
     }
 
+    @Test("a hierarchical anchor proves forward distance separately from backward reorder depth")
+    func partialForwardPrefix() {
+        let ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9]
+        let dts = (0..<12).map { Int64($0) * 3600 }
+        #expect(H264PartialCompositionRepair.provenForwardDepth(
+            dts: dts, ranks: ranks, lead: 7200, reorderDepth: 2) == 3)
+        #expect(H264PartialCompositionRepair.provenForwardDepth(
+            dts: dts, ranks: ranks, lead: 3600, reorderDepth: 2) == nil)
+        #expect(H264PartialCompositionRepair.provenForwardDepth(
+            dts: dts, ranks: ranks, lead: 7200, reorderDepth: 1) == nil)
+        #expect(H264PartialCompositionRepair.provenForwardDepth(
+            dts: dts, ranks: [0, 5, 3, 2, 4, 9, 7, 6, 8, 13, 11, 10],
+            lead: 7200, reorderDepth: 2) == nil)
+    }
+
+    @Test("a variable-cadence missing head requires an exactly corroborated container lead")
+    func variableCadenceHeadProof() {
+        let dts: [Int64] = [-96000, -48000, 0, 48000, 96000, 144000,
+                            192000, 240000, 288000, 328040, 368080, 408120]
+        let pocs: [Int64] = [0, 6, 2, 4, 12, 8, 10, 18, 14, 16, 24, 20]
+        let keys = [true] + Array(repeating: false, count: 11)
+        #expect(H264PartialCompositionRepair.missingHeadForwardDepth(
+            dts: dts, pts: dts, pocs: pocs, keys: keys,
+            streamStart: 0, ladderStart: -96000, reorderDepth: 2) == 2)
+        #expect(H264PartialCompositionRepair.missingHeadForwardDepth(
+            dts: dts, pts: dts, pocs: pocs, keys: keys,
+            streamStart: 1, ladderStart: -96000, reorderDepth: 2) == nil)
+        var healthy = dts
+        healthy[0] = 0
+        #expect(H264PartialCompositionRepair.missingHeadForwardDepth(
+            dts: dts, pts: healthy, pocs: pocs, keys: keys,
+            streamStart: 0, ladderStart: -96000, reorderDepth: 2) == nil)
+    }
+
     @Test("a sample that does not start on a picture-order origin cannot be anchored")
     func mustStartOnOrigin() {
         var samples = malformedSamples()
@@ -175,6 +209,29 @@ struct H264CompositionOffsetRepairTests {
         let landingDTS: Int64 = landing?.dts ?? -1
         #expect(landingPTS == 500500)
         #expect(landingDTS == 498498)
+    }
+
+    /// Audit BIT-101: in fragmented MP4 the step comes from `tfdt` (64-bit) and a landing picture
+    /// order can sit near -2^31 through `delta_pic_order_cnt_bottom`, so the re-anchor product
+    /// leaves Int64. The picture stays unrepaired and the next keyframe gets another chance.
+    @Test("a re-anchor whose arithmetic leaves Int64 is refused, not trapped on")
+    func reanchorOverflowIsRefused() {
+        var rewriter = H264CompositionOffsetRepair.Rewriter(
+            plan: H264CompositionOffsetRepair.Plan(step: 1 << 34, decodeLead: 1 << 35, shift: 0, pocStep: 2))
+        rewriter.noteSeek()
+        #expect(rewriter.rewrite(dts: 1 << 40, pictureOrderCount: -2_147_482_646, isKeyframe: true) == nil)
+        #expect(rewriter.unrepairedPictures == 1)
+        #expect(rewriter.sequenceAnchorDTS == nil)
+        let landing = rewriter.rewrite(dts: 1 << 40, pictureOrderCount: 0, isKeyframe: true)
+        #expect(landing?.pts == 1 << 40)
+    }
+
+    @Test("a presentation shift between opposite ends of Int64 falls back to no shift")
+    func presentationShiftOverflow() {
+        #expect(H264CompositionOffsetRepair.presentationShift(
+            streamStartTime: Int64.max - 1, ladderStart: -(Int64.max - 1), decodeLead: 2002) == 0)
+        #expect(H264CompositionOffsetRepair.presentationShift(
+            streamStartTime: -(Int64.max - 1), ladderStart: Int64.max - 1, decodeLead: 2002) == 0)
     }
 
     @Test("without an anchor a picture is emitted untouched rather than guessed at")

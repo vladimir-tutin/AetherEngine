@@ -67,6 +67,66 @@ struct VideoRoutingPolicyTests {
             codecID: AV_CODEC_ID_AV1, fieldOrder: AV_FIELD_PROGRESSIVE, av1Available: true))
     }
 
+    @Test("AE#1144: tvOS keeps AV1 off the hardware decoder unless a host lifts the hold",
+          .timeLimit(.minutes(3)))
+    func tvOSHoldsHardwareAV1() {
+        #expect(VideoRoutingPolicy.usesHardwareAV1(
+            hardwareDecodeSupported: true, isTVOS: false, allowedOnTVOS: false))
+        #expect(!VideoRoutingPolicy.usesHardwareAV1(
+            hardwareDecodeSupported: true, isTVOS: true, allowedOnTVOS: false))
+        #expect(VideoRoutingPolicy.usesHardwareAV1(
+            hardwareDecodeSupported: true, isTVOS: true, allowedOnTVOS: true))
+        for isTVOS in [false, true] {
+            for allowed in [false, true] {
+                #expect(!VideoRoutingPolicy.usesHardwareAV1(
+                    hardwareDecodeSupported: false, isTVOS: isTVOS, allowedOnTVOS: allowed))
+            }
+        }
+    }
+
+    @Test("Only AV1 routing evaluates the hardware capability probe")
+    func hardwareProbeIsLazy() {
+        var calls = 0
+        func probe() -> Bool { calls += 1; return true }
+        for codec in [AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_NONE,
+                      AV_CODEC_ID_VP9, AV_CODEC_ID_MPEG2VIDEO] {
+            _ = VideoRoutingPolicy.requiresSoftwarePath(
+                codecID: codec, fieldOrder: AV_FIELD_PROGRESSIVE, av1Available: probe())
+        }
+        #expect(calls == 0)
+        #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_AV1, fieldOrder: AV_FIELD_PROGRESSIVE, av1Available: probe()))
+        #expect(calls == 1)
+    }
+
+    @Test("progressive software codecs do not need hardware deinterlace warm-up")
+    func progressiveCodecsSkipDeinterlaceWarmup() {
+        for codec in [AV_CODEC_ID_NONE, AV_CODEC_ID_VP8, AV_CODEC_ID_VP9, AV_CODEC_ID_AV1, AV_CODEC_ID_HEVC] {
+            #expect(!VideoRoutingPolicy.requiresDeinterlaceWarmup(codecID: codec, fieldOrder: AV_FIELD_UNKNOWN))
+        }
+        for codec in [AV_CODEC_ID_H264, AV_CODEC_ID_MPEG4, AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_VC1] {
+            #expect(!VideoRoutingPolicy.requiresDeinterlaceWarmup(codecID: codec, fieldOrder: AV_FIELD_PROGRESSIVE))
+        }
+    }
+
+    @Test("interlaced and unknown legacy sources preserve hardware deinterlace warm-up")
+    func interlacedSourcesWarmDeinterlacer() {
+        for order in VideoRoutingPolicy.interlacedFieldOrders {
+            for codec in [AV_CODEC_ID_H264, AV_CODEC_ID_MPEG4, AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_VC1,
+                          AV_CODEC_ID_DVVIDEO, AV_CODEC_ID_MPEG1VIDEO, AV_CODEC_ID_H263, AV_CODEC_ID_PRORES] {
+                #expect(VideoRoutingPolicy.requiresDeinterlaceWarmup(codecID: codec, fieldOrder: order))
+            }
+        }
+        for codec in [AV_CODEC_ID_MPEG4, AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_VC1] {
+            #expect(VideoRoutingPolicy.requiresDeinterlaceWarmup(codecID: codec, fieldOrder: AV_FIELD_UNKNOWN))
+        }
+        #expect(!VideoRoutingPolicy.requiresDeinterlaceWarmup(codecID: AV_CODEC_ID_H264, fieldOrder: AV_FIELD_UNKNOWN))
+        #expect(VideoRoutingPolicy.requiresDeinterlaceWarmup(
+            codecID: AV_CODEC_ID_H264, fieldOrder: AV_FIELD_UNKNOWN, spsIndicatesInterlaced: true))
+        #expect(!VideoRoutingPolicy.requiresDeinterlaceWarmup(
+            codecID: AV_CODEC_ID_H264, fieldOrder: AV_FIELD_PROGRESSIVE, spsIndicatesInterlaced: true))
+    }
+
     // MARK: - #150 SPS frame_mbs_only fallback for UNKNOWN field order
 
     @Test("UNKNOWN field order + SPS frame_mbs_only=0 routes to software")
@@ -146,6 +206,56 @@ struct VideoRoutingPolicyTests {
             codecID: AV_CODEC_ID_H264, dvProfile: nil, canHardwareDecode: { true }))
         #expect(!VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
             codecID: AV_CODEC_ID_HEVC, dvProfile: nil, canHardwareDecode: { true }))
+    }
+
+    @Test("H.264 High 4:2:2 / 4:4:4 goes software where the native path does not render it")
+    func non420H264SoftwareWhereNativeDoesNotRenderIt() {
+        for profile: Int32 in [122, 244, 44, 122 | 0x800, 244 | 0x800] {
+            #expect(VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
+                codecID: AV_CODEC_ID_H264, dvProfile: nil, h264Profile: profile,
+                nativeRendersNon420H264: false, canHardwareDecode: { true }))
+        }
+    }
+
+    /// x264 writes High 4:4:4 Predictive (244) for lossless 4:2:0, and High 4:2:2 can carry 4:2:0.
+    @Test("the pixel format decides the chroma when the probe found one")
+    func non420RuleReadsThePixelFormat() {
+        for format in [AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUVJ420P] {
+            #expect(!VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
+                codecID: AV_CODEC_ID_H264, dvProfile: nil, h264Profile: 244, pixelFormat: format.rawValue,
+                nativeRendersNon420H264: false, canHardwareDecode: { true }))
+        }
+        for format in [AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV422P10LE] {
+            #expect(VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
+                codecID: AV_CODEC_ID_H264, dvProfile: nil, h264Profile: 100, pixelFormat: format.rawValue,
+                nativeRendersNon420H264: false, canHardwareDecode: { true }))
+        }
+        #expect(VideoRoutingPolicy.routesH264AheadOfProbe(
+            profile: 244, pixelFormat: AV_PIX_FMT_YUV444P.rawValue, nativeRendersNon420H264: false))
+        #expect(!VideoRoutingPolicy.routesH264AheadOfProbe(
+            profile: 244, pixelFormat: AV_PIX_FMT_YUV444P.rawValue, nativeRendersNon420H264: true))
+    }
+
+    @Test("4:2:0 H.264, an unknown profile, and HEVC keep the probe's answer")
+    func non420RuleLeavesOtherStreamsToTheProbe() {
+        for profile: Int32 in [66, 77, 100, 110, AV_PROFILE_UNKNOWN] {
+            #expect(!VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
+                codecID: AV_CODEC_ID_H264, dvProfile: nil, h264Profile: profile,
+                nativeRendersNon420H264: false, canHardwareDecode: { true }))
+        }
+        #expect(!VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
+            codecID: AV_CODEC_ID_HEVC, dvProfile: nil, h264Profile: 244,
+            nativeRendersNon420H264: false, canHardwareDecode: { true }))
+    }
+
+    @Test("where the native path renders non-4:2:0 H.264 the probe still decides")
+    func non420RuleOffWhereNativeRendersIt() {
+        #expect(!VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
+            codecID: AV_CODEC_ID_H264, dvProfile: nil, h264Profile: 244,
+            nativeRendersNon420H264: true, canHardwareDecode: { true }))
+        #expect(VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
+            codecID: AV_CODEC_ID_H264, dvProfile: nil, h264Profile: 244,
+            nativeRendersNon420H264: true, canHardwareDecode: { false }))
     }
 
     @Test("codecs outside the gate ignore it (own policy governs them)")
@@ -228,45 +338,296 @@ struct VideoRoutingPolicyTests {
             codecID: AV_CODEC_ID_H264, dvProfile: 5, canHardwareDecode: { false }))
     }
 
-    // MARK: - #176 follow-up: IPT-only DV is unrepresentable on the software path
+    // MARK: - #176 follow-up: IPT-only DV on the software path
 
-    @Test("AV1 DV P10.0 (no base layer) is unrepresentable in software")
-    func av1Profile100Unrepresentable() {
-        #expect(VideoRoutingPolicy.softwarePathCannotRepresent(
-            codecID: AV_CODEC_ID_AV1, dvProfile: 10, dvBlCompatID: 0))
+    @Test("AV1 DV P10.0 plays in software, its RPU goes on the frame")
+    func av1Profile100Eligible() {
+        #expect(!VideoRoutingPolicy.softwarePathCannotRepresent(
+            codecID: AV_CODEC_ID_AV1, dvProfile: 10, dvBlCompatID: 0, opensProfile5: false))
     }
 
     @Test("AV1 DV P10.1 / P10.2 / P10.4 stay software-eligible (compatible base layer)")
     func av1Profile10CompatBaseEligible() {
         for compat in [1, 2, 4] {
             #expect(!VideoRoutingPolicy.softwarePathCannotRepresent(
-                codecID: AV_CODEC_ID_AV1, dvProfile: 10, dvBlCompatID: compat))
+                codecID: AV_CODEC_ID_AV1, dvProfile: 10, dvBlCompatID: compat, opensProfile5: false))
         }
     }
 
-    @Test("HEVC DV P5 is unrepresentable in software (forward-only escape hatch)")
-    func hevcProfile5Unrepresentable() {
+    @Test("HEVC DV P5 needs a VideoToolbox session on the software host")
+    func hevcProfile5NeedsHardware() {
+        #expect(!VideoRoutingPolicy.softwarePathCannotRepresent(
+            codecID: AV_CODEC_ID_HEVC, dvProfile: 5, dvBlCompatID: 0, opensProfile5: true))
         #expect(VideoRoutingPolicy.softwarePathCannotRepresent(
-            codecID: AV_CODEC_ID_HEVC, dvProfile: 5, dvBlCompatID: 0))
+            codecID: AV_CODEC_ID_HEVC, dvProfile: 5, dvBlCompatID: 0, opensProfile5: false))
     }
 
     @Test("HEVC DV P7 / P8 and non-DV streams stay software-eligible")
     func hevcOtherProfilesEligible() {
         for profile in [7, 8] {
             #expect(!VideoRoutingPolicy.softwarePathCannotRepresent(
-                codecID: AV_CODEC_ID_HEVC, dvProfile: profile, dvBlCompatID: 1))
+                codecID: AV_CODEC_ID_HEVC, dvProfile: profile, dvBlCompatID: 1, opensProfile5: false))
         }
         #expect(!VideoRoutingPolicy.softwarePathCannotRepresent(
-            codecID: AV_CODEC_ID_HEVC, dvProfile: nil, dvBlCompatID: nil))
+            codecID: AV_CODEC_ID_HEVC, dvProfile: nil, dvBlCompatID: nil, opensProfile5: false))
         #expect(!VideoRoutingPolicy.softwarePathCannotRepresent(
-            codecID: AV_CODEC_ID_AV1, dvProfile: nil, dvBlCompatID: nil))
+            codecID: AV_CODEC_ID_AV1, dvProfile: nil, dvBlCompatID: nil, opensProfile5: false))
     }
 
     @Test("non-DV-capable codecs never trip the unrepresentable check")
     func otherCodecsNeverUnrepresentable() {
         for codec in [AV_CODEC_ID_H264, AV_CODEC_ID_VP9, AV_CODEC_ID_MPEG2VIDEO] {
             #expect(!VideoRoutingPolicy.softwarePathCannotRepresent(
-                codecID: codec, dvProfile: 10, dvBlCompatID: 0))
+                codecID: codec, dvProfile: 10, dvBlCompatID: 0, opensProfile5: false))
         }
+    }
+
+    // MARK: - Profile 7 dual-layer routing & hardware capability gate
+
+    @Test("HEVC DV P7 routes to software for dual-layer Metal reconstruction when HW decode confirmed")
+    func dvProfile7RoutesToSoftwareWithHardwareDecode() {
+        #expect(VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            dolbyVisionHandling: .automatic,
+            preferDualLayerDolbyVision: true,
+            canHardwareDecode: { true },
+            elType: "FEL"
+        ) == DualLayerRouteDecision.isBuiltIn)
+    }
+
+    @Test("the el_type probe is only wanted when its answer can change the route")
+    func enhancementLayerProbeIsGated() {
+        func wanted(codec: AVCodecID = AV_CODEC_ID_HEVC, profile: Int? = 7,
+                    handling: DolbyVisionHandling = .automatic, prefer: Bool = true,
+                    hardware: (() -> Bool)? = { true }) -> Bool {
+            VideoRoutingPolicy.dualLayerRouteIsWanted(
+                codecID: codec, dvProfile: profile, dolbyVisionHandling: handling,
+                preferDualLayerDolbyVision: prefer, canHardwareDecode: hardware)
+        }
+        #expect(wanted() == DualLayerRouteDecision.isBuiltIn)
+        #expect(!wanted(prefer: false), "not opted in: no probe")
+        #expect(!wanted(handling: .baseLayerOnly))
+        #expect(!wanted(hardware: { false }), "no proven hardware session: the host would not compose")
+        #expect(!wanted(profile: 8))
+        #expect(!wanted(profile: nil))
+        #expect(!wanted(codec: AV_CODEC_ID_H264))
+        // The probe's gate and the routing decision share one predicate: FEL routes exactly when it holds.
+        for prefer in [true, false] {
+            let routes = VideoRoutingPolicy.requiresSoftwarePath(
+                codecID: AV_CODEC_ID_HEVC, fieldOrder: AV_FIELD_PROGRESSIVE, av1Available: true,
+                dvProfile: 7, preferDualLayerDolbyVision: prefer, canHardwareDecode: { true }, elType: "FEL")
+            #expect(routes == wanted(prefer: prefer))
+        }
+    }
+
+    @Test("HEVC DV P7 FEL stays native when the caller does not opt in")
+    func dvProfile7FelStaysNativeByDefault() {
+        #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            canHardwareDecode: { true },
+            elType: "FEL"
+        ))
+    }
+
+    @Test("HEVC DV P7 stays native when preferDualLayerDolbyVision is disabled")
+    func dvProfile7StaysNativeWhenPreferDualLayerDisabled() {
+        #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            dolbyVisionHandling: .automatic,
+            preferDualLayerDolbyVision: false,
+            canHardwareDecode: { true },
+            elType: "FEL"
+        ))
+    }
+
+    @Test("HEVC DV P7 stays native when hardware decode is unsupported")
+    func dvProfile7StaysNativeWhenHardwareUnsupported() {
+        #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            dolbyVisionHandling: .automatic,
+            preferDualLayerDolbyVision: true,
+            canHardwareDecode: { false },
+            elType: "FEL"
+        ))
+    }
+
+    @Test("HEVC DV P7 FEL stays native when the hardware probe is unclassifiable")
+    func dvProfile7StaysNativeWhenProbeUnclassifiable() throws {
+        // No extradata: the probe has nothing to judge, so the verdict is .unclassifiable. The
+        // permissive gate keeps native for that; the strict one the FEL route uses must say no,
+        // because SoftwarePlaybackHost would give such a stream to libavcodec.
+        let par = try #require(avcodec_parameters_alloc())
+        defer { var p: UnsafeMutablePointer<AVCodecParameters>? = par; avcodec_parameters_free(&p) }
+        par.pointee.codec_id = AV_CODEC_ID_HEVC
+        par.pointee.width = 3840
+        par.pointee.height = 2160
+        guard case .unclassifiable = VTCapabilityProbe.hardwareDecodeVerdict(codecpar: par) else {
+            Issue.record("expected an unclassifiable verdict for a config record without extradata")
+            return
+        }
+        #expect(VTCapabilityProbe.canHardwareDecode(codecpar: par))
+        #expect(!VTCapabilityProbe.opensHardwareDecoder(codecpar: par))
+        #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            dolbyVisionHandling: .automatic,
+            preferDualLayerDolbyVision: true,
+            canHardwareDecode: { VTCapabilityProbe.opensHardwareDecoder(codecpar: par) },
+            elType: "FEL"
+        ))
+    }
+
+    @Test("HEVC DV P7 stays native when dolbyVisionHandling is baseLayerOnly")
+    func dvProfile7StaysNativeWhenBaseLayerOnly() {
+        #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            dolbyVisionHandling: .baseLayerOnly,
+            preferDualLayerDolbyVision: true,
+            canHardwareDecode: { true },
+            elType: "FEL"
+        ))
+    }
+
+    // MARK: - Profile 7 FEL vs MEL routing
+
+    @Test("Profile 7 FEL / MEL table-driven routing matrix (dolby-vision-fel.md §5.2)")
+    func profile7RoutingMatrix() {
+        struct TestCase {
+            let elType: String?
+            let handling: DolbyVisionHandling
+            let preferDualLayer: Bool
+            let canHardwareDecode: Bool
+            let expectedSoftware: Bool
+        }
+
+        let elTypes: [String?] = ["FEL", "MEL", nil]
+        let handlings: [DolbyVisionHandling] = [.automatic, .baseLayerOnly]
+        let preferOptions = [true, false]
+        let hwOptions = [true, false]
+
+        var cases: [TestCase] = []
+        for el in elTypes {
+            for handling in handlings {
+                for prefer in preferOptions {
+                    for hw in hwOptions {
+                        // Section 5.2 table:
+                        // P7 FEL + .automatic + preferDualLayerDolbyVision (true) + HW decode -> software host,
+                        // in a build with the DualLayerDolbyVision trait. All other combinations -> native (false)
+                        let expected = DualLayerRouteDecision.isBuiltIn
+                            && el == "FEL"
+                            && handling == .automatic
+                            && prefer
+                            && hw
+                        cases.append(TestCase(
+                            elType: el,
+                            handling: handling,
+                            preferDualLayer: prefer,
+                            canHardwareDecode: hw,
+                            expectedSoftware: expected
+                        ))
+                    }
+                }
+            }
+        }
+
+        #expect(cases.count == 24)
+
+        for c in cases {
+            let actual = VideoRoutingPolicy.requiresSoftwarePath(
+                codecID: AV_CODEC_ID_HEVC,
+                fieldOrder: AV_FIELD_PROGRESSIVE,
+                av1Available: true,
+                dvProfile: 7,
+                dolbyVisionHandling: c.handling,
+                preferDualLayerDolbyVision: c.preferDualLayer,
+                canHardwareDecode: { c.canHardwareDecode },
+                elType: c.elType
+            )
+            #expect(
+                actual == c.expectedSoftware,
+                "Failed for elType=\(String(describing: c.elType)), handling=\(c.handling), prefer=\(c.preferDualLayer), hw=\(c.canHardwareDecode): expected \(c.expectedSoftware), got \(actual)"
+            )
+        }
+    }
+
+    @Test("Profile 7 FEL routes to software when HW decode and dual-layer preferred")
+    func felRoutesToSoftware() {
+        #expect(VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            dolbyVisionHandling: .automatic,
+            preferDualLayerDolbyVision: true,
+            canHardwareDecode: { true },
+            elType: "FEL"
+        ) == DualLayerRouteDecision.isBuiltIn)
+    }
+
+    @Test("Profile 7 MEL stays native regardless of preferences")
+    func melStaysNativeAlways() {
+        // All combinations: each dolbyVisionHandling, preferDualLayerDolbyVision, hardware avail
+        for handling in [DolbyVisionHandling.automatic, .baseLayerOnly] {
+            for prefer in [true, false] {
+                for hardware in [true, false] {
+                    #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+                        codecID: AV_CODEC_ID_HEVC,
+                        fieldOrder: AV_FIELD_PROGRESSIVE,
+                        av1Available: true,
+                        dvProfile: 7,
+                        dolbyVisionHandling: handling,
+                        preferDualLayerDolbyVision: prefer,
+                        canHardwareDecode: { hardware },
+                        elType: "MEL"
+                    ),
+                    "MEL should stay native with handling=\(handling), prefer=\(prefer), hw=\(hardware)")
+                }
+            }
+        }
+    }
+
+    @Test("Profile 7 MEL ignores dolbyVisionHandling and prefer settings")
+    func melIgnoresOptions() {
+        #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            dolbyVisionHandling: .automatic,
+            preferDualLayerDolbyVision: true,
+            canHardwareDecode: { true },
+            elType: "MEL"
+        ))
+    }
+
+    @Test("Profile 7 no el_type stays native (docs §5.2: only explicit FEL routes software)")
+    func noElTypeStaysNative() {
+        #expect(!VideoRoutingPolicy.requiresSoftwarePath(
+            codecID: AV_CODEC_ID_HEVC,
+            fieldOrder: AV_FIELD_PROGRESSIVE,
+            av1Available: true,
+            dvProfile: 7,
+            dolbyVisionHandling: .automatic,
+            preferDualLayerDolbyVision: true,
+            canHardwareDecode: { true },
+            elType: nil
+        ))
     }
 }

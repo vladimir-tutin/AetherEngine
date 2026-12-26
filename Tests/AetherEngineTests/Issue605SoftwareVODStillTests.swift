@@ -9,7 +9,7 @@ import Testing
 /// moving the consumer, or every preview would rewind playback. And the run is offered exactly where
 /// a commit would be a cache hit: a target past the retained frontier has a real frame the store
 /// does not hold yet, so the frame before it is the wrong answer rather than a close one.
-@Suite("Software VOD scrub stills from the packet cache (AE#605)")
+@Suite("Software VOD scrub stills from the packet cache (AE#605)", .offCooperativePool, .timeLimit(.minutes(3)))
 struct Issue605SoftwareVODStillTests {
 
     // MARK: - FIFO history walk
@@ -28,8 +28,7 @@ struct Issue605SoftwareVODStillTests {
         let root = try Self.makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         // 64-byte chunks hold two 28-byte records, so ten records span five chunks.
-        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64, retainConsumed: true,
-                                              parentDirectory: root)
+        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64, parentDirectory: root)
         var cursors: [SoftwarePacketDiskFIFO.Cursor] = []
         for value in UInt8(0)..<10 { cursors.append(try fifo.append(Self.record(value))) }
 
@@ -47,8 +46,7 @@ struct Issue605SoftwareVODStillTests {
     func historyWalkStopsEarly() throws {
         let root = try Self.makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64, retainConsumed: true,
-                                              parentDirectory: root)
+        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64, parentDirectory: root)
         var cursors: [SoftwarePacketDiskFIFO.Cursor] = []
         for value in UInt8(0)..<10 { cursors.append(try fifo.append(Self.record(value))) }
 
@@ -64,8 +62,7 @@ struct Issue605SoftwareVODStillTests {
     func historyWalkRefusesStaleCursor() throws {
         let root = try Self.makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64, retainConsumed: true,
-                                              parentDirectory: root)
+        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64, parentDirectory: root)
         let stale = try fifo.append(Self.record(1))
         try fifo.reset()
         try fifo.append(Self.record(2))
@@ -81,8 +78,7 @@ struct Issue605SoftwareVODStillTests {
     func historyWalkRefusesEvictedCursor() throws {
         let root = try Self.makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64, retainConsumed: true,
-                                              parentDirectory: root)
+        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64, parentDirectory: root)
         var cursors: [SoftwarePacketDiskFIFO.Cursor] = []
         for value in UInt8(0)..<10 { cursors.append(try fifo.append(Self.record(value))) }
         for _ in 0..<6 { _ = try fifo.pop() }
@@ -126,21 +122,17 @@ struct Issue605SoftwareVODStillTests {
     private static func parkedCache(root: URL, forwardSeconds: Double,
                                     keyframeEvery: Int = pictureRate) throws -> SoftwarePacketReadAhead {
         let counter = Counter()
-        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64 * 1024, retainConsumed: true,
-                                              parentDirectory: root)
+        let fifo = try SoftwarePacketDiskFIFO(chunkTargetBytes: 64 * 1024, parentDirectory: root)
         let cache = SoftwarePacketReadAhead(
             video: .init(index: 0, numerator: 1, denominator: tickRate), audio: nil,
             byteBudget: 50_000_000, forwardSeconds: forwardSeconds, initialSourceClock: 0,
             fifo: fifo
         ) { _ in Self.sourcePacket(index: counter.next(), keyframeEvery: keyframeEvery) }
         cache.start()
-        let deadline = Date().addingTimeInterval(10)
-        var previous = -1
-        while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.15)
-            let now = counter.value
-            if now == previous, now > 0 { break }
-            previous = now
+        // The park itself, not a counter that held still for 150 ms: a producer that is merely slow
+        // on a loaded machine looked parked to that, and the still past its frontier came back nil.
+        while !cache.producerParkedForTesting {
+            Thread.sleep(forTimeInterval: 0.02)
         }
         return cache
     }

@@ -49,6 +49,67 @@ struct Issue460SessionOptionCorrectionTests {
         #expect(SessionOptionCorrection.refusedFields(from: base, to: hls) == ["nativeRemoteHLS"])
         var sequential = base; sequential.sequentialOrigin = true
         #expect(SessionOptionCorrection.refusedFields(from: base, to: sequential) == ["sequentialOrigin"])
+        var held = base; held.heldSourceConnection = true
+        #expect(SessionOptionCorrection.refusedFields(from: base, to: held) == ["heldSourceConnection"])
+        var secondary = base; secondary.sharedOutputRole = .secondary
+        #expect(SessionOptionCorrection.refusedFields(from: base, to: secondary) == ["sharedOutputRole"])
+        var origin = base; origin.timelineOrigin = 31.25
+        #expect(SessionOptionCorrection.refusedFields(from: base, to: origin) == ["timelineOrigin"])
+    }
+
+    /// `loadIdentityFields` is the documented list and `refusedFields` the enforcement, written
+    /// separately on purpose (typed comparison). `sharedOutputRole` once sat in the list without a
+    /// comparison and was silently applied; this keeps the two from drifting apart again.
+    @Test("changing every identity field at once refuses exactly the identity list")
+    func everyIdentityFieldIsCompared() {
+        let base = LoadOptions()
+        var proposed = base
+        proposed.sourceDiagnosticsContext = .init(playbackID: UUID(), attemptID: UUID())
+        proposed.isLive = true
+        proposed.audioOnly = true
+        proposed.nativeRemoteHLS = true
+        proposed.sequentialOrigin = true
+        proposed.heldSourceConnection = true
+        proposed.sharesSourceBytes = true
+        proposed.sourceByteStoreMemoryBytes = 32 * 1024 * 1024
+        proposed.sharedOutputRole = .secondary
+        proposed.timelineOrigin = 31.25
+        proposed.decryption = ClearKeyDecryption(defaultKey: Data(repeating: 7, count: 16))
+        #expect(SessionOptionCorrection.refusedFields(from: base, to: proposed)
+                == SessionOptionCorrection.loadIdentityFields)
+    }
+
+    @Test("diagnostic identity cannot be added, removed or changed by an internal reload")
+    func diagnosticIdentityChangesAreRefused() {
+        let context = SourceNetworkDiagnostics.Context(playbackID: UUID(), attemptID: UUID())
+        var current = LoadOptions()
+        var proposed = current
+        proposed.sourceDiagnosticsContext = context
+        #expect(SessionOptionCorrection.refusedFields(from: current, to: proposed) == ["sourceDiagnosticsContext"])
+        current = proposed
+        let replacements: [SourceNetworkDiagnostics.Context?] = [
+            nil,
+            .init(playbackID: UUID(), attemptID: context.attemptID),
+            .init(playbackID: context.playbackID, attemptID: UUID())
+        ]
+        for replacement in replacements {
+            proposed.sourceDiagnosticsContext = replacement
+            #expect(SessionOptionCorrection.refusedFields(from: current, to: proposed) == ["sourceDiagnosticsContext"])
+        }
+    }
+
+    @Test("an equal diagnostic identity permits a tuning correction")
+    func equalDiagnosticIdentityAllowsTuning() {
+        let context = SourceNetworkDiagnostics.Context(playbackID: UUID(), attemptID: UUID())
+        var current = LoadOptions()
+        current.sourceDiagnosticsContext = context
+        var proposed = current
+        proposed.sourceDiagnosticsContext = .init(playbackID: context.playbackID, attemptID: context.attemptID)
+        #expect(SessionOptionCorrection.refusedFields(from: current, to: proposed).isEmpty)
+        #expect(SessionOptionCorrection.changedFields(from: current, to: proposed).isEmpty)
+        proposed.audioDelaySeconds = 0.5
+        #expect(SessionOptionCorrection.refusedFields(from: current, to: proposed).isEmpty)
+        #expect(SessionOptionCorrection.changedFields(from: current, to: proposed) == ["audioDelaySeconds"])
     }
 
     @Test("several identity changes are all named, not just the first")
@@ -150,6 +211,35 @@ struct Issue460ReloadWithOptionsTests {
         #expect(engine.loadedOptions.isLive)
     }
 
+    @Test("a diagnostic identity correction refuses before teardown or tuning installation")
+    func diagnosticIdentityRefusesBeforeTeardown() async throws {
+        let engine = try AetherEngine()
+        var seeded = LoadOptions()
+        seeded.sourceDiagnosticsContext = .init(playbackID: UUID(), attemptID: UUID())
+        engine.setLoadedOptionsForTesting(seeded)
+        let url = URL(string: "https://example.test/movie.mkv")!
+        engine.loadedURL = url
+        engine.state = .playing
+        let generation = engine.loadGeneration
+        do {
+            try await engine.reloadAtCurrentPosition {
+                $0.sourceDiagnosticsContext = .init(playbackID: UUID(), attemptID: UUID())
+                $0.audioDelaySeconds = 0.5
+            }
+            Issue.record("expected a diagnostic identity refusal")
+        } catch let error as AetherEngineError {
+            guard case .loadIdentityNotCorrectable(let fields) = error else {
+                Issue.record("expected loadIdentityNotCorrectable, got \(error)")
+                return
+            }
+            #expect(fields == ["sourceDiagnosticsContext"])
+        }
+        #expect(engine.loadedOptions == seeded)
+        #expect(engine.loadedURL == url)
+        #expect(engine.state == .playing)
+        #expect(engine.loadGeneration == generation)
+    }
+
     @Test("a refused correction does not install the options it refused")
     func refusedCorrectionDoesNotInstall() async throws {
         let engine = try AetherEngine()
@@ -160,7 +250,7 @@ struct Issue460ReloadWithOptionsTests {
 
         // Refused for the session, not for the fields: the tuning change rides along and must not
         // survive a reload that never happened.
-        try? await engine.reloadAtCurrentPosition {
+        _ = try? await engine.reloadAtCurrentPosition {
             $0.autoplay = false
             $0.teletextPage = 888
         }
@@ -178,7 +268,7 @@ struct Issue460ReloadWithOptionsTests {
 
         var seenHeader: String?
         var seenMatchContent: Bool?
-        try? await engine.reloadAtCurrentPosition {
+        _ = try? await engine.reloadAtCurrentPosition {
             seenHeader = $0.httpHeaders["Authorization"]
             seenMatchContent = $0.matchContentEnabled
         }
@@ -191,12 +281,14 @@ struct Issue460ReloadWithOptionsTests {
         let engine = try AetherEngine()
         var seeded = LoadOptions()
         seeded.httpHeaders = ["Authorization": "Bearer stale"]
+        seeded.sourceDiagnosticsContext = .init(playbackID: UUID(), attemptID: UUID())
         engine.setLoadedOptionsForTesting(seeded)
 
         var corrected = seeded
         corrected.httpHeaders["Authorization"] = "Bearer fresh"
         engine.applySessionOptionCorrection(corrected)
         #expect(engine.loadedOptions.httpHeaders["Authorization"] == "Bearer fresh")
+        #expect(engine.loadedOptions.sourceDiagnosticsContext == seeded.sourceDiagnosticsContext)
     }
 }
 

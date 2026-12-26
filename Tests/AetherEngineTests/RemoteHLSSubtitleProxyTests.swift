@@ -48,7 +48,7 @@ struct RemoteHLSSubtitleProxyTests {
         let stores = tracks.map { _ in NativeSubtitleCueStore() }
 
         let jobs = RemoteHLSSubtitleProvider.fillJobs(tracks: tracks, stores: stores,
-                                                      defaultHeaders: [:])
+                                                      defaultHeaders: [:], mediaURL: nil)
         #expect(jobs.count == 1)
         #expect(jobs[0].targets.map(\.streamIndex) == [2, 3])
     }
@@ -60,7 +60,7 @@ struct RemoteHLSSubtitleProxyTests {
                       Self.track(100_001, url: container, headers: ["X-Token": "b"])]
         let stores = tracks.map { _ in NativeSubtitleCueStore() }
         #expect(RemoteHLSSubtitleProvider.fillJobs(tracks: tracks, stores: stores,
-                                                   defaultHeaders: [:]).count == 2)
+                                                   defaultHeaders: [:], mediaURL: nil).count == 2)
     }
 
     @Test("A track without its own headers inherits the load's")
@@ -68,7 +68,8 @@ struct RemoteHLSSubtitleProxyTests {
         let tracks = [Self.track(100_000, url: URL(string: "https://origin.test/en.srt")!)]
         let stores = tracks.map { _ in NativeSubtitleCueStore() }
         let jobs = RemoteHLSSubtitleProvider.fillJobs(tracks: tracks, stores: stores,
-                                                      defaultHeaders: ["Authorization": "Bearer x"])
+                                                      defaultHeaders: ["Authorization": "Bearer x"],
+                                                      mediaURL: URL(string: "https://origin.test/movie.m3u8"))
         #expect(jobs.first?.headers == ["Authorization": "Bearer x"])
     }
 
@@ -78,7 +79,7 @@ struct RemoteHLSSubtitleProxyTests {
     func masterIsServedVerbatim() async throws {
         let provider = RemoteHLSSubtitleProvider(
             tracks: [Self.track(100_000, url: URL(string: "https://origin.test/en.srt")!)],
-            masterBody: Self.master, programDuration: 1200, defaultHeaders: [:])
+            masterBody: Self.master, programDuration: 1200, defaultHeaders: [:], mediaURL: nil)
         let server = HLSLocalServer(provider: provider)
         try server.start()
         defer { server.stop() }
@@ -92,7 +93,7 @@ struct RemoteHLSSubtitleProxyTests {
     func playlistURLPrefersTheStaticMaster() throws {
         let provider = RemoteHLSSubtitleProvider(
             tracks: [Self.track(100_000, url: URL(string: "https://origin.test/en.srt")!)],
-            masterBody: Self.master, programDuration: 1200, defaultHeaders: [:])
+            masterBody: Self.master, programDuration: 1200, defaultHeaders: [:], mediaURL: nil)
         #expect(provider.masterCodecs == nil)
         let server = HLSLocalServer(provider: provider)
         try server.start()
@@ -104,7 +105,7 @@ struct RemoteHLSSubtitleProxyTests {
     func subtitlePlaylistIsWholeProgram() async throws {
         let provider = RemoteHLSSubtitleProvider(
             tracks: [Self.track(100_000, url: URL(string: "https://origin.test/en.srt")!)],
-            masterBody: Self.master, programDuration: 1234.5, defaultHeaders: [:])
+            masterBody: Self.master, programDuration: 1234.5, defaultHeaders: [:], mediaURL: nil)
         let server = HLSLocalServer(provider: provider)
         try server.start()
         defer { server.stop() }
@@ -122,7 +123,7 @@ struct RemoteHLSSubtitleProxyTests {
     func mediaIsNotServed() async throws {
         let provider = RemoteHLSSubtitleProvider(
             tracks: [Self.track(100_000, url: URL(string: "https://origin.test/en.srt")!)],
-            masterBody: Self.master, programDuration: 1200, defaultHeaders: [:])
+            masterBody: Self.master, programDuration: 1200, defaultHeaders: [:], mediaURL: nil)
         let server = HLSLocalServer(provider: provider)
         try server.start()
         defer { server.stop() }
@@ -131,7 +132,7 @@ struct RemoteHLSSubtitleProxyTests {
         #expect(try await Self.get("/\(server.pathToken)/init.mp4", port: server.port).status == 404)
     }
 
-    @Test("A decoded sidecar is served as whole-program WebVTT", .timeLimit(.minutes(2)))
+    @Test("A decoded sidecar is served as whole-program WebVTT", .timeLimit(.minutes(3)))
     func sidecarBecomesWebVTT() async throws {
         let srt = """
         1
@@ -150,14 +151,12 @@ struct RemoteHLSSubtitleProxyTests {
 
         let provider = RemoteHLSSubtitleProvider(
             tracks: [Self.track(100_000, url: file)],
-            masterBody: Self.master, programDuration: 60, defaultHeaders: [:],
-            vttFillWaitSeconds: 10)
+            masterBody: Self.master, programDuration: 60, defaultHeaders: [:], mediaURL: nil)
         let server = HLSLocalServer(provider: provider)
         try server.start()
         defer { server.stop(); provider.cancelFill() }
-        // Await the fill instead of letting the handler's budget race it. The decode is a detached
-        // Task, so on a saturated cooperative pool (a parallel test run on a 3-core CI box, 2026-08-08)
-        // it gets no thread for tens of seconds, the budget expires, and the request comes back empty.
+        // Await the fill: the handler answers a request that beats it with a 404 (AE#984), and the
+        // decode is a detached Task that a saturated cooperative pool can leave without a thread.
         provider.startFill()
         await provider.awaitFill()
 
@@ -250,39 +249,39 @@ struct RemoteHLSSubtitleProxyTests {
 
     @Test("An infinite, negative or absurd EXTINF is refused before it becomes a program duration")
     func rejectsHostileSegmentDurations() {
-        #expect(throws: RemoteHLSSubtitleProxy.Refusal.self) {
-            _ = try RemoteHLSSubtitleProxy.sumSegmentDurations([Self.seg(.infinity)])
+        #expect(throws: RemoteHLSStandIn.Refusal.self) {
+            _ = try RemoteHLSStandIn.sumSegmentDurations([Self.seg(.infinity)])
         }
-        #expect(throws: RemoteHLSSubtitleProxy.Refusal.self) {
-            _ = try RemoteHLSSubtitleProxy.sumSegmentDurations([Self.seg(.nan)])
+        #expect(throws: RemoteHLSStandIn.Refusal.self) {
+            _ = try RemoteHLSStandIn.sumSegmentDurations([Self.seg(.nan)])
         }
-        #expect(throws: RemoteHLSSubtitleProxy.Refusal.self) {
-            _ = try RemoteHLSSubtitleProxy.sumSegmentDurations([Self.seg(-1)])
+        #expect(throws: RemoteHLSStandIn.Refusal.self) {
+            _ = try RemoteHLSStandIn.sumSegmentDurations([Self.seg(-1)])
         }
-        #expect(throws: RemoteHLSSubtitleProxy.Refusal.self) {
+        #expect(throws: RemoteHLSStandIn.Refusal.self) {
             // Finite, but a sum this large is still out of range (audit NAT-1's "finite but huge" case).
-            _ = try RemoteHLSSubtitleProxy.sumSegmentDurations([Self.seg(5e18), Self.seg(5e18)])
+            _ = try RemoteHLSStandIn.sumSegmentDurations([Self.seg(5e18), Self.seg(5e18)])
         }
     }
 
     @Test("An ordinary EXTINF sum is unaffected")
     func sumsOrdinaryDurations() throws {
-        let total = try RemoteHLSSubtitleProxy.sumSegmentDurations([Self.seg(5), Self.seg(6.5)])
+        let total = try RemoteHLSStandIn.sumSegmentDurations([Self.seg(5), Self.seg(6.5)])
         #expect(total == 11.5)
     }
 
     @Test("A non-finite or absurd program duration is clamped before it reaches the provider's segment")
     func providerClampsAHostileProgramDuration() {
         let providerInf = RemoteHLSSubtitleProvider(
-            tracks: [], masterBody: Self.master, programDuration: .infinity, defaultHeaders: [:])
+            tracks: [], masterBody: Self.master, programDuration: .infinity, defaultHeaders: [:], mediaURL: nil)
         #expect(providerInf.segmentDuration(at: 0).isFinite)
 
         let providerHuge = RemoteHLSSubtitleProvider(
-            tracks: [], masterBody: Self.master, programDuration: 5e18, defaultHeaders: [:])
-        #expect(providerHuge.segmentDuration(at: 0) <= RemoteHLSSubtitleProxy.maxProgramDurationSeconds)
+            tracks: [], masterBody: Self.master, programDuration: 5e18, defaultHeaders: [:], mediaURL: nil)
+        #expect(providerHuge.segmentDuration(at: 0) <= RemoteHLSStandIn.maxProgramDurationSeconds)
 
         let providerNaN = RemoteHLSSubtitleProvider(
-            tracks: [], masterBody: Self.master, programDuration: .nan, defaultHeaders: [:])
+            tracks: [], masterBody: Self.master, programDuration: .nan, defaultHeaders: [:], mediaURL: nil)
         #expect(providerNaN.segmentDuration(at: 0) == 1)
     }
 

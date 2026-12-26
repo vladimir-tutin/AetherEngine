@@ -52,11 +52,16 @@ struct HDR10PlusScanInputBudgetTests {
 }
 
 /// Matroska with the plain HDR10 fixture's two HEVC frames at the head and a long PCM tail after them.
-private enum TailHeavyMatroska {
+/// `junkTail` swaps the PCM clusters for zeros that no EBML element starts in, which libavformat
+/// resyncs through byte by byte inside a single `av_read_frame`.
+enum TailHeavyMatroska {
 
-    static func make(foreignBytes: Int) throws -> Data {
+    /// `bareRecord` leaves the hvcC as its 22-byte header with no parameter-set arrays, the record of a
+    /// source whose parameter sets are in-band.
+    static func make(foreignBytes: Int, junkTail: Bool = false, bareRecord: Bool = false) throws -> Data {
         let mp4 = try ProbeTestFixtures.decode(HDR10PlusProbeIntegrationTests.hdr10Base64)
-        let (hvcC, frames) = try hevcTrack(mp4)
+        var (hvcC, frames) = try hevcTrack(mp4)
+        if bareRecord { hvcC = Array(hvcC.prefix(22)) + [0] }
 
         var out = Data()
         out += element([0x1A, 0x45, 0xDF, 0xA3],
@@ -89,7 +94,8 @@ private enum TailHeavyMatroska {
                             simpleBlock(track: 1, relative: 0, payload: frames[0]) +
                             simpleBlock(track: 1, relative: 40, payload: frames[1]))
         let silence = [UInt8](repeating: 0, count: blockBytes)
-        for i in 0..<max(1, foreignBytes / blockBytes) {
+        if junkTail { clusters += [UInt8](repeating: 0, count: foreignBytes) }
+        for i in 0..<(junkTail ? 0 : max(1, foreignBytes / blockBytes)) {
             clusters += element([0x1F, 0x43, 0xB6, 0x75],
                                 element([0xE7], uint(100 + i * 170)) +
                                 simpleBlock(track: 2, relative: 0, payload: silence))

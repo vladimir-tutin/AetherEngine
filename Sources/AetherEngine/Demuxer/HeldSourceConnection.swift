@@ -121,7 +121,7 @@ final class HeldSourceConnection: @unchecked Sendable {
         self.generation = generation
         self.ticket = ticket
         self.delegate = delegate
-        self.queue = DispatchQueue(label: "aether.avio.held.\(label)")
+        self.queue = DispatchQueue(label: "aether.avio.held.\(label)", qos: .userInitiated)
     }
 
     var isCancelled: Bool {
@@ -192,9 +192,10 @@ final class HeldSourceConnection: @unchecked Sendable {
                 extraHeaders: extraHeaders, originalURL: source, redirectURL: target)
             let head = try open(target, headers: headers)
             if let location = Self.redirectLocation(head), hops < Self.maxRedirects {
-                guard let next = URL(string: location, relativeTo: target)?.absoluteURL else {
+                guard let resolved = URL(string: location, relativeTo: target)?.absoluteURL else {
                     throw ConnectionError.malformedResponse("unresolvable Location: \(location)")
                 }
+                let next = RedirectHeaderPolicy.upgradedDowngrade(resolved, from: target) ?? resolved
                 hops += 1
                 closeSocket()
                 OriginRequestBudget.shared.noteRedirect(from: source, to: next)
@@ -226,9 +227,10 @@ final class HeldSourceConnection: @unchecked Sendable {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = Self.readTimeout
         configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
-        let session = URLSession(configuration: configuration,
+        // AE#1196: a stream task follows the session's proxy configurations like a data task does.
+        let session = URLSession(configuration: EngineNetwork.configure(configuration),
                                  delegate: EngineTLS.sessionDelegate,
-                                 delegateQueue: nil)
+                                 delegateQueue: AVIOReader.makePlaybackDelegateQueue())
         let task = session.streamTask(withHostName: host, port: port)
 
         stateLock.lock()
@@ -321,7 +323,17 @@ final class HeldSourceConnection: @unchecked Sendable {
     }
 
     private func readHead() throws -> ResponseHead {
-        var head = Data()
+        while true {
+            let head = try readHeadOnce()
+            if !Self.isInterim(head) { return head }
+        }
+    }
+
+    private func readHeadOnce() throws -> ResponseHead {
+        stateLock.lock()
+        var head = pending
+        pending = Data()
+        stateLock.unlock()
         let separator = Data("\r\n\r\n".utf8)
         while head.range(of: separator) == nil {
             let (chunk, eof) = try readFromSocket(maxLength: 64 * 1024)
@@ -338,7 +350,7 @@ final class HeldSourceConnection: @unchecked Sendable {
         }
         let body = Data(head[split.upperBound...])
         stateLock.lock()
-        pending = body + pending
+        pending = body
         stateLock.unlock()
         return try ResponseHead(rawHead: head[..<split.lowerBound])
     }
@@ -419,6 +431,30 @@ extension HeldSourceConnection {
         }
     }
 
+    /// How a response's body ends, decided once for the held and the persistent connection (audit NET-R204).
+    enum BodyFramingKind: Equatable {
+        case empty
+        case chunked
+        case identity(Int64)
+        case untilClose
+    }
+
+    /// 1xx other than 101 is an interim answer; the real head follows it on the same connection (RFC 9110 15.2).
+    static func isInterim(_ head: ResponseHead) -> Bool {
+        (100..<200).contains(head.status) && head.status != 101
+    }
+
+    /// 1xx, 204 and 304 carry no body whatever their headers say. A negative or unparsable
+    /// `Content-Length` is not a length, so the body is read to the close.
+    static func bodyFramingKind(for head: ResponseHead) -> BodyFramingKind {
+        if (100..<200).contains(head.status) || head.status == 204 || head.status == 304 { return .empty }
+        if head.headers["transfer-encoding"]?.lowercased().contains("chunked") == true { return .chunked }
+        if let raw = head.headers["content-length"], let length = Int64(raw), length >= 0 {
+            return .identity(length)
+        }
+        return .untilClose
+    }
+
     static func redirectLocation(_ head: ResponseHead) -> String? {
         guard (301...308).contains(head.status), head.status != 304, head.status != 305 else { return nil }
         return head.headers["location"]
@@ -435,20 +471,19 @@ extension HeldSourceConnection {
     }
 
     fileprivate static func framing(for head: ResponseHead) -> BodyFraming {
-        if head.headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
-            return .chunked(ChunkedBodyDecoder())
+        switch bodyFramingKind(for: head) {
+        case .empty: return .identity(remaining: 0)
+        case .chunked: return .chunked(ChunkedBodyDecoder())
+        case .identity(let length): return .identity(remaining: length)
+        case .untilClose: return .untilClose
         }
-        if let raw = head.headers["content-length"], let length = Int64(raw) {
-            return .identity(remaining: length)
-        }
-        return .untilClose
     }
 
     static func requestBytes(target: URL,
                              host: String,
                              port: Int,
                              secure: Bool,
-                             offset: Int64,
+                             offset: Int64?,
                              extraHeaders: [String: String],
                              userAgent: String?) throws -> Data {
         // Audit DMX-4: the path goes on the wire as the URL spells it. `URL.path` is decoded, so
@@ -463,16 +498,18 @@ extension HeldSourceConnection {
         // A non-default port belongs in Host, since the origin may route on it.
         let hostHeader = (secure && port == 443) || (!secure && port == 80) ? hostName : "\(hostName):\(port)"
 
+        // A nil offset is a whole-resource GET (AE#732's segment fetches), which carries no Range of
+        // its own; the caller's applies, which is how an EXT-X-BYTERANGE segment names its sub-range.
         var lines = ["GET \(path) HTTP/1.1",
-                     "Host: \(hostHeader)",
-                     "Range: bytes=\(offset)-",
-                     "Accept: */*",
-                     "Accept-Encoding: identity",
-                     "Connection: keep-alive"]
+                     "Host: \(hostHeader)"]
+        if let offset { lines.append("Range: bytes=\(offset)-") }
+        lines += ["Accept: */*",
+                  "Accept-Encoding: identity",
+                  "Connection: keep-alive"]
         if let userAgent { lines.append("User-Agent: \(userAgent)") }
         // The caller's headers win: they carry the source's authentication, and a duplicate of a
         // header set above would be sent twice.
-        let reserved = Set(["host", "range", "connection", "accept-encoding"])
+        let reserved = Set(["host", "connection", "accept-encoding"] + (offset == nil ? [] : ["range"]))
         for (name, value) in extraHeaders where !reserved.contains(name.lowercased()) {
             lines.removeAll { $0.lowercased().hasPrefix(name.lowercased() + ":") }
             lines.append("\(name): \(value)")
@@ -506,6 +543,16 @@ final class ChunkedBodyDecoder {
     private var buffer = Data()
     private var state: State = .size
 
+    /// Audit DMX-111: a size, terminator or trailer line longer than this is a malformed origin. A
+    /// line with no CRLF would otherwise be buffered and rescanned for one that is not coming.
+    static let maxLineBytes = 4096
+    /// Framing bytes (size lines, terminators, blank lines, trailer fields) the decoder consumes
+    /// without one byte of body in between. Bounds the states that consume without producing:
+    /// endless blank lines, endless trailer fields.
+    static let maxFramingBytes = 64 * 1024
+    private static let crlf = Data("\r\n".utf8)
+    private var framingBytes = 0
+
     var isComplete: Bool {
         if case .done = state { return true }
         return false
@@ -524,7 +571,7 @@ final class ChunkedBodyDecoder {
             case .done:
                 break loop
             case .size:
-                guard let line = takeLine() else { break loop }
+                guard let line = try takeLine() else { break loop }
                 if line.isEmpty { continue }   // tolerate the CRLF of a preceding chunk
                 let sizeField = line.split(separator: ";", maxSplits: 1).first.map(String.init) ?? line
                 guard let size = Int(sizeField.trimmingCharacters(in: .whitespaces), radix: 16), size >= 0 else {
@@ -537,34 +584,48 @@ final class ChunkedBodyDecoder {
                 if want == 0 { break loop }
                 out.append(buffer.prefix(want))
                 buffer.removeFirst(want)
+                framingBytes = 0
                 state = remaining - want == 0 ? .dataTerminator : .data(remaining: remaining - want)
             case .dataTerminator:
-                guard let line = takeLine() else { break loop }
+                guard let line = try takeLine() else { break loop }
                 guard line.isEmpty else { throw ChunkedError.expectedChunkTerminator(line) }
                 state = .size
             case .trailer:
-                guard let line = takeLine() else { break loop }
+                guard let line = try takeLine() else { break loop }
                 if line.isEmpty { state = .done }
             }
         }
         return out.isEmpty ? nil : out
     }
 
-    private func takeLine() -> String? {
-        guard let range = buffer.range(of: Data("\r\n".utf8)) else { return nil }
+    /// The next CRLF-terminated line, nil while there is not one yet. Only the first
+    /// `maxLineBytes + 2` bytes are searched, so a line with no end costs a bounded scan and is
+    /// refused instead of waited for.
+    private func takeLine() throws -> String? {
+        let window = buffer.startIndex..<min(buffer.endIndex, buffer.startIndex + Self.maxLineBytes + 2)
+        guard let range = buffer.range(of: Self.crlf, in: window) else {
+            if buffer.count >= Self.maxLineBytes + 2 { throw ChunkedError.lineTooLong }
+            return nil
+        }
+        framingBytes += buffer.distance(from: buffer.startIndex, to: range.upperBound)
+        if framingBytes > Self.maxFramingBytes { throw ChunkedError.framingTooLong }
         let line = String(decoding: buffer[..<range.lowerBound], as: UTF8.self)
         buffer.removeSubrange(..<range.upperBound)
         return line
     }
 
-    enum ChunkedError: LocalizedError {
+    enum ChunkedError: LocalizedError, Equatable {
         case badChunkSize(String)
         case expectedChunkTerminator(String)
+        case lineTooLong
+        case framingTooLong
 
         var errorDescription: String? {
             switch self {
             case .badChunkSize(let line): return "bad chunk size line: \(line)"
             case .expectedChunkTerminator(let line): return "expected a chunk terminator, got: \(line)"
+            case .lineTooLong: return "a chunked size or trailer line passed \(ChunkedBodyDecoder.maxLineBytes) bytes"
+            case .framingTooLong: return "chunked framing passed \(ChunkedBodyDecoder.maxFramingBytes) bytes without a body byte"
             }
         }
     }

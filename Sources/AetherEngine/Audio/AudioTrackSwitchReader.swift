@@ -209,22 +209,30 @@ final class AudioOwnershipGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Decode one main-demux audio packet and enqueue what it produced, unless a side reader owns
+    /// the renderer. `feedEpoch` / `outputEpoch` are the producer's and the output's epochs read
+    /// BEFORE the packet was read (upstream AE#492 / DEC-106): a seek's flush that lands in between
+    /// retires the packet inside the producer or refuses its buffers at the output.
+    /// `accepted` is false when the output refused a buffer; the caller drops the packet.
     func decodeAndEnqueueMain(
-        decoder: AudioDecoder,
+        decoder: any SoftwareAudioProducing,
         packet: UnsafeMutablePointer<AVPacket>,
+        feedEpoch: UInt64,
+        outputEpoch: UInt64,
         output: AudioOutput,
         tap: (@Sendable (CMSampleBuffer) -> Void)?,
         admitAfterDecode: () -> Bool = { true }
-    ) -> [CMSampleBuffer] {
+    ) -> (buffers: [CMSampleBuffer], accepted: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        guard sideGeneration == nil else { return [] }
-        let buffers = decoder.decode(packet: packet)
+        guard sideGeneration == nil else { return ([], true) }
+        let buffers = decoder.decode(packet: packet, epoch: feedEpoch)
         // AE#491: a seek's flush can land inside `decode`; its buffers then belong to the position
         // the seek left behind and must not join the freshly flushed queue or move the frontier.
-        guard admitAfterDecode() else { return [] }
+        guard admitAfterDecode() else { return ([], false) }
         mainPacketsDecoded += 1
         mainBuffersProduced += buffers.count
+        var enqueueEpoch = outputEpoch
 
         // FLUSH OWNERSHIP: the decoder is the only component that knows whether an EMITTED buffer
         // actually changed channel count, and it latches exactly that (`consumeDSPFormatDidChange`).
@@ -232,8 +240,13 @@ final class AudioOwnershipGate: @unchecked Sendable {
         // the very first buffer of the new format. Previously this latch was never read by anyone and
         // the host flushed speculatively on an OutputMode enum compare instead, which fires even when
         // the resulting width is identical (e.g. a stereo source where every mode yields 2ch).
-        if decoder.consumeDSPFormatDidChange() {
+        // Only the PCM decoder runs the DSP; the bitstream and object-audio producers have no latch.
+        if (decoder as? AudioDecoder)?.consumeDSPFormatDidChange() == true {
+            // This flush retires the output epoch read before the packet; the buffers in hand are
+            // the first of the NEW format and must go in, so they enqueue under the epoch it left.
+            let unchangedSinceRead = output.epoch == outputEpoch
             output.flush()
+            if unchangedSinceRead { enqueueEpoch = output.epoch }
             EngineLog.emit(
                 "[AudioDSP] action=flush owner=decoder-emitted-format-change "
                 + "trigger=channel-count-changed decision=drop-stale-format-queue "
@@ -263,14 +276,18 @@ final class AudioOwnershipGate: @unchecked Sendable {
         }
 
         for buffer in buffers {
-            tap?(buffer)
-            output.enqueue(sampleBuffer: buffer)
+            guard output.enqueue(sampleBuffer: buffer, ifEpoch: enqueueEpoch) else { return (buffers, false) }
+        }
+        // #95: mirrored behind the accept, so a refused buffer is not transcribed. The tap transcribes
+        // PCM, so a producer that hands the renderer compressed audio decodes it here.
+        if let tap {
+            for buffer in decoder.tapBuffers(for: packet, produced: buffers) { tap(buffer) }
         }
         if let last = buffers.last {
             let pts = CMSampleBufferGetPresentationTimeStamp(last)
             if pts.isValid { frontierPtsSeconds = pts.seconds }
         }
-        return buffers
+        return (buffers, true)
     }
 
     func activateSide(

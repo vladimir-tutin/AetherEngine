@@ -6,10 +6,11 @@ import AetherLibavformat
 import AetherLibavcodec
 import AetherLibavutil
 import AetherLibswresample
+import os
 
 /// FFmpeg software audio decoder: compressed AVPackets -> multichannel interleaved Float32 PCM in CMSampleBuffers
-/// for AVSampleBufferAudioRenderer. Uses libswresample to interleaved Float32 at source rate/channels (up to 7.1)
-/// with proper AudioChannelLayout. Non-Atmos tracks only; EAC3+JOC Atmos passes through AVPlayer.
+/// for AVSampleBufferAudioRenderer. Uses libswresample to interleaved Float32 at source rate/channels (up to 7.1,
+/// or a 7.1.4 / 9.1.6 PCM bed, `WidePCMLayout`) with proper AudioChannelLayout. Non-Atmos tracks only; EAC3+JOC Atmos passes through AVPlayer.
 final class AudioDecoder: @unchecked Sendable {
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
@@ -23,6 +24,13 @@ final class AudioDecoder: @unchecked Sendable {
 
     /// Source stream time base for PTS conversion.
     private var timeBase: AVRational = AVRational(num: 1, den: 90000)
+    private var codecID: AVCodecID = AV_CODEC_ID_NONE
+    /// The load's bridge mode: a 7.1.4 or 9.1.6 PCM bed keeps its width only under `.lossless`
+    /// (`WidePCMLayout`). Set before `open`.
+    var bridgeMode: AudioBridgeMode = .surroundCompat
+    /// The Atmos bed an output above 8 channels is (`WidePCMLayout`); nil at 8 or fewer, which keep
+    /// `audioChannelLayoutTag(for:)`.
+    private var wideBed: SpatialSpeakerLayout?
 
     /// TrueHD/MLP/lossless emit ~40-sample frames (0.83ms @48kHz); feeding 1200+ tiny CMSampleBuffers/sec makes
     /// AVSampleBufferAudioRenderer accept them then silently drop multichannel output. Coalesce to >= this many
@@ -142,7 +150,36 @@ final class AudioDecoder: @unchecked Sendable {
     private var configuredInput = ResamplerInputParameters()
 
     private(set) var sampleRate: Int32 = 0
+    /// The channels the decoder OUTPUTS: the source's, or fewer under an `AudioShaping` cap.
     private(set) var channels: Int32 = 0
+    /// Width the resampler writes: `channels`, or the source's bed while it goes binaural.
+    private var mixChannels: Int32 = 0
+
+    /// AE#923. Set before `open`; a change mid-session arrives as a new decoder or a re-anchor.
+    var shaping = AudioShaping()
+    private var shapingStage: AudioShapingStage?
+
+    /// Sodalite#242: the track's loudness correction in dB, nil for none. Can change mid-session; the
+    /// processor ramps to the new value over one buffer. Runs ahead of the shaping graph.
+    var normalizationGainDB: Double? {
+        get { normalization.gainDB }
+        set { normalization.gainDB = newValue }
+    }
+
+    /// What the normalization stage did over the session, nil if it never ran.
+    var normalizationStatistics: NormalizationGainProcessor.Statistics? { normalization.statistics }
+
+    private let normalization = NormalizationGainStage()
+
+    /// The processor for the current output format, built on first use once a gain is set, rebuilt
+    /// when the format changes. Decode thread only.
+    private func normalizationProcessor() -> NormalizationGainProcessor? {
+        normalization.processor(
+            sampleRate: Double(sampleRate),
+            channels: Int(mixChannels > 0 ? mixChannels : channels),
+            rebuildOnFormatChange: true
+        )
+    }
 
     func open(stream: UnsafeMutablePointer<AVStream>) throws {
         guard let codecpar = stream.pointee.codecpar else {
@@ -151,8 +188,15 @@ final class AudioDecoder: @unchecked Sendable {
 
         timeBase = stream.pointee.time_base
         sampleRate = codecpar.pointee.sample_rate
+        codecID = codecpar.pointee.codec_id
         channels = codecpar.pointee.ch_layout.nb_channels
-        if channels <= 0 || channels > 8 { channels = 2 }
+        if case .refused(let reason) = WidePCMLayout.verdict(codecID: codecID, layout: &codecpar.pointee.ch_layout, mode: bridgeMode) {
+            EngineLog.emit("[AudioDecoder] \(channels)-channel source cannot keep its width: \(reason). It plays as stereo.",
+                           category: .swPlayback)
+        }
+        if channels <= 0 || (channels > 8 && !WidePCMLayout.carries(codecID: codecID, layout: &codecpar.pointee.ch_layout, mode: bridgeMode)) {
+            channels = 2
+        }
 
         guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
             throw AudioDecoderError.unsupportedCodec
@@ -167,7 +211,7 @@ final class AudioDecoder: @unchecked Sendable {
             throw AudioDecoderError.parameterCopyFailed
         }
 
-        guard avcodec_open2(ctx, codec, nil) >= 0 else {
+        guard AudioDecoderOptions.open(ctx, codec) >= 0 else {
             throw AudioDecoderError.openFailed
         }
 
@@ -220,6 +264,7 @@ final class AudioDecoder: @unchecked Sendable {
     /// re-anchors from its own container PTS. On a failed rebuild `swrContext` stays nil and the
     /// caller skips the frame; the next frame retries, mirroring the lazy-init failure mode.
     private func rebuildResampler(for frame: UnsafeMutablePointer<AVFrame>) -> CMSampleBuffer? {
+        drainShapingTailIfRebuilding(for: frame)
         let flushed = emitPending()
         EngineLog.emit(
             "[AudioDecoder] input format changed mid-stream ("
@@ -233,16 +278,47 @@ final class AudioDecoder: @unchecked Sendable {
         return flushed
     }
 
+    /// The output rate and channel count a frame's resampler will be built for.
+    private func resolvedOutput(for frame: UnsafeMutablePointer<AVFrame>) -> (rate: Int32, channels: Int32) {
+        let rate = frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : sampleRate
+        let frameChannels = frame.pointee.ch_layout.nb_channels
+        // A carried bed keeps its width unless a cap or binaural folds it; then it folds from 7.1.
+        let wide = frameChannels > 8 && WidePCMLayout.keepsWidth(under: shaping, sourceChannels: frameChannels)
+            && WidePCMLayout.carries(codecID: codecID, layout: &frame.pointee.ch_layout, mode: bridgeMode)
+        var width = frameChannels > 0 && (frameChannels <= 8 || wide) ? frameChannels : min(channels, 8)
+        if shaping.isActive { width = shaping.outputChannels(forSource: width) }
+        // A wide bed leaves at the rendered bed's rate, as on the bridge.
+        return (wide ? WidePCMLayout.sampleRate : rate, width)
+    }
+
+    /// AUD-207: a format change replaces the shaping graph, and its held latency belongs to the
+    /// format it was built for. Pushed out here, before `sampleRate` and `channels` move.
+    private func drainShapingTailIfRebuilding(for frame: UnsafeMutablePointer<AVFrame>) {
+        guard let stage = shapingStage, stage.hasGraph else { return }
+        let (rate, width) = resolvedOutput(for: frame)
+        var outLayout = AVChannelLayout()
+        makeOutputLayout(width, frame: frame, into: &outLayout)
+        var inLayout = AVChannelLayout()
+        if frame.pointee.ch_layout.nb_channels > 0 {
+            av_channel_layout_copy(&inLayout, &frame.pointee.ch_layout)
+        } else {
+            av_channel_layout_default(&inLayout, width)
+        }
+        defer { av_channel_layout_uninit(&inLayout); av_channel_layout_uninit(&outLayout) }
+        stage.drainIfRebuilding(sampleRate: rate, outputLayout: &outLayout, sourceLayout: &inLayout) { planes, count, pts in
+            self.appendShaped(planes, count: count, pts: pts)
+        }
+    }
+
     private func initResamplerFromFrame(_ frame: UnsafeMutablePointer<AVFrame>) -> Bool {
         // Refresh rate/channels from the frame (codecpar was a hint, the frame is truth). Runs on the
         // first frame and again after a mid-stream format change tore the context down (#452).
-        if frame.pointee.sample_rate > 0 { sampleRate = frame.pointee.sample_rate }
         let frameChannels = frame.pointee.ch_layout.nb_channels
-        if frameChannels > 0 && frameChannels <= 8 { channels = frameChannels }
+        (sampleRate, channels) = resolvedOutput(for: frame)
 
         var outLayout = AVChannelLayout()
         // #401: this is the order the stamped layout has to name, so both come from one place.
-        makeResamplerOutputLayout(channels, into: &outLayout)
+        makeOutputLayout(channels, frame: frame, into: &outLayout)
 
         // Input layout: frame's if valid, else a synthesised default. Key for TrueHD 7.1 (the frame has it right
         // after decoding even when codecpar didn't).
@@ -261,9 +337,34 @@ final class AudioDecoder: @unchecked Sendable {
         let inFmt = AVSampleFormat(rawValue: frame.pointee.format)
         let inRate = frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : sampleRate
 
+        // The stage first: whether it has a graph decides what the resampler writes (a binaural bed
+        // goes in at the source's width and leaves the stage as stereo).
+        var swrOutLayout = AVChannelLayout()
+        defer { av_channel_layout_uninit(&swrOutLayout) }
+        // Binaural alone does nothing for a stereo source, so it gets no stage; one that already has
+        // one keeps it across a layout change.
+        if shaping.isActive(forSourceChannels: frameChannels) || shapingStage != nil {
+            let stage = shapingStage ?? AudioShapingStage(shaping: shaping, outputFormat: AV_SAMPLE_FMT_FLT)
+            shapingStage = stage
+            let hadGraph = stage.hasGraph
+            let hasGraph = stage.configure(sampleRate: sampleRate, outputLayout: &outLayout, sourceLayout: &inLayout) {
+                planes, count, pts in self.appendShaped(planes, count: count, pts: pts)
+            }
+            stage.resamplerLayout(source: &inLayout, output: &outLayout, into: &swrOutLayout)
+            if !hadGraph || !hasGraph {
+                EngineLog.emit("[AudioDecoder] AE#923 shaping \(shaping.summary): "
+                               + "\(frameChannels)ch -> \(channels)ch"
+                               + (hasGraph ? "" : ", filter graph unavailable, dynamics off"),
+                               category: .swPlayback)
+            }
+        } else {
+            av_channel_layout_copy(&swrOutLayout, &outLayout)
+        }
+        mixChannels = swrOutLayout.nb_channels
+
         let ret = swr_alloc_set_opts2(
             &swrContext,
-            &outLayout,
+            &swrOutLayout,
             AV_SAMPLE_FMT_FLT,
             sampleRate,
             &inLayout,
@@ -272,8 +373,10 @@ final class AudioDecoder: @unchecked Sendable {
             0,
             nil
         )
-        guard ret >= 0, swrContext != nil else { return false }
-        guard swr_init(swrContext) >= 0 else {
+        guard ret >= 0, let swr = swrContext else { return false }
+        AudioShapingMatrix.applyFold(stage: shapingStage, to: swr, input: &inLayout, output: &swrOutLayout,
+                                     outputFormat: AV_SAMPLE_FMT_FLT)
+        guard swr_init(swr) >= 0 else {
             swr_free(&swrContext)
             return false
         }
@@ -307,6 +410,9 @@ final class AudioDecoder: @unchecked Sendable {
         // Drop the limiter envelope too: a reduction earned by a loud passage before the seek must
         // not duck the first buffers after it.
         dspProcessor.reset()
+        shapingStage?.reset()
+        // The limiter's delay line holds pre-seek audio; the next buffer builds a fresh one.
+        normalization.reset()
         #if DEBUG
         _loggedZeroConvert = false
         #endif
@@ -339,6 +445,27 @@ final class AudioDecoder: @unchecked Sendable {
                 }
             }
         }
+        // Sodalite#242: the limiter's delay line holds the last few ms; silence pushes them out.
+        if let processor = normalization.currentProcessor, swrContext != nil {
+            let frames = processor.lookaheadFrames
+            var tail = [Float](repeating: 0, count: frames * Int(mixChannels))
+            tail.withUnsafeMutableBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                processor.process(interleaved: base, frames: frames)
+                if let stage = shapingStage, stage.hasGraph {
+                    stage.process(base, frames: frames, channels: Int(mixChannels), pts: nil) { planes, count, pts in
+                        appendShaped(planes, count: count, pts: pts)
+                    }
+                } else {
+                    base.withMemoryRebound(to: UInt8.self, capacity: buffer.count * 4) {
+                        pendingBytes.append($0, count: buffer.count * 4)
+                    }
+                    pendingSampleCount += frames
+                }
+            }
+        }
+        // The shaping graph holds back its latency; the drain pushes it out, sample-aligned.
+        shapingStage?.drain { planes, count, pts in appendShaped(planes, count: count, pts: pts) }
         // Force-emit whatever is left below the coalescing threshold (emitPending only needs > 0 samples).
         if let sampleBuffer = emitPending() { results.append(sampleBuffer) }
         return results
@@ -362,6 +489,19 @@ final class AudioDecoder: @unchecked Sendable {
 
     deinit {
         close()
+    }
+
+    /// The layout the resampler writes for `width` channels: above 8 only a carried wide PCM source gets
+    /// there, and it leaves in its bed's order. Records that bed for the format description.
+    private func makeOutputLayout(_ width: Int32, frame: UnsafeMutablePointer<AVFrame>, into layout: inout AVChannelLayout) {
+        if width > 8, frame.pointee.ch_layout.nb_channels == width,
+           let bed = WidePCMLayout.bed(codecID: codecID, layout: &frame.pointee.ch_layout, mode: bridgeMode) {
+            wideBed = bed
+            WidePCMLayout.outputLayout(for: bed, into: &layout)
+        } else {
+            wideBed = nil
+            makeResamplerOutputLayout(width, into: &layout)
+        }
     }
 
     // MARK: - Format Description
@@ -393,7 +533,7 @@ final class AudioDecoder: @unchecked Sendable {
             mReserved: 0
         )
 
-        let layoutTag = audioChannelLayoutTag(for: channels)
+        let layoutTag = wideBed?.channelLayoutTag ?? audioChannelLayoutTag(for: channels)
         var layout = AudioChannelLayout(
             mChannelLayoutTag: layoutTag,
             mChannelBitmap: [],
@@ -435,7 +575,7 @@ final class AudioDecoder: @unchecked Sendable {
         let maxOutputSamples = Int(swr_get_out_samples(swr, frame.pointee.nb_samples))
         guard maxOutputSamples > 0 else { return }
 
-        let bytesPerSample = Int(channels) * 4
+        let bytesPerSample = Int(mixChannels) * 4
         let bufferSize = maxOutputSamples * bytesPerSample
         let tempBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { tempBuffer.deallocate() }
@@ -460,17 +600,43 @@ final class AudioDecoder: @unchecked Sendable {
         }
         #endif
         guard convertedSamples > 0 else { return }
+        if let processor = normalizationProcessor() {
+            tempBuffer.withMemoryRebound(to: Float.self, capacity: Int(convertedSamples) * Int(mixChannels)) {
+                processor.process(interleaved: $0, frames: Int(convertedSamples))
+            }
+        }
+        if let stage = shapingStage, stage.hasGraph {
+            // The graph runs on its own sample count; the pts rides along in samples and comes back
+            // with the output sample it belongs to (see AudioShapingGraph, Timing).
+            let pts: Int64? = frame.pointee.pts == Self.noPTS ? nil
+                : av_rescale_q(frame.pointee.pts, timeBase, AVRational(num: 1, den: sampleRate))
+            tempBuffer.withMemoryRebound(to: Float.self, capacity: Int(convertedSamples) * Int(mixChannels)) {
+                stage.process($0, frames: Int(convertedSamples), channels: Int(mixChannels), pts: pts) { planes, count, pts in
+                    appendShaped(planes, count: count, pts: pts)
+                }
+            }
+            return
+        }
 
         // First frame in a new accumulator captures the PTS; subsequent frames only extend the buffer.
         if pendingSampleCount == 0 {
-            let pts = frame.pointee.pts
-            pendingStartPTS = (pts != Int64.min)
-                ? CMTimeMake(value: pts * Int64(timeBase.num), timescale: Int32(timeBase.den))
-                : .invalid
+            pendingStartPTS = SourceTimestampBounds.cmTime(ticks: frame.pointee.pts, timeBase: timeBase)
         }
 
         pendingBytes.append(tempBuffer, count: Int(convertedSamples) * bytesPerSample)
         pendingSampleCount += Int(convertedSamples)
+    }
+
+    private static let noPTS: Int64 = -0x7FFFFFFFFFFFFFFF - 1
+
+    /// One shaped output chunk (interleaved Float32, `channels` wide) into the accumulator.
+    private func appendShaped(_ planes: [UnsafeMutableRawPointer?], count: Int, pts: Int64?) {
+        guard count > 0, let base = planes.first ?? nil else { return }
+        if pendingSampleCount == 0 {
+            pendingStartPTS = pts.map { CMTime(value: $0, timescale: sampleRate) } ?? .invalid
+        }
+        pendingBytes.append(base.assumingMemoryBound(to: UInt8.self), count: count * Int(channels) * 4)
+        pendingSampleCount += count
     }
 
     /// Build a CMSampleBuffer from the pending accumulator and reset it. Nil if nothing pending.

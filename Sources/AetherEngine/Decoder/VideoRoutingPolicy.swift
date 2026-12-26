@@ -7,13 +7,39 @@ import AetherLibavutil
 /// (bwdif) can deinterlace it. tvOS AVPlayer does not deinterlace, so 1080i broadcast otherwise combs.
 enum VideoRoutingPolicy {
 
+    /// HEVC Dolby Vision profiles whose base layer is IPT-PQ-c2 and has no colour of its own: Profile 5,
+    /// and Profile 20, Dolby Vision on MV-HEVC (3D). Profile 20's base view is a Profile 5 base view
+    /// with a Profile 5 RPU (`dovi_tool` reads the RPU of a real sample as 5), and its second view
+    /// travels in NAL units of its own layer, so everything that holds for 5 holds for 20.
+    static func hevcDolbyVisionHasIPTBase(_ dvProfile: Int?) -> Bool {
+        dvProfile == 5 || dvProfile == 20
+    }
+
     /// Field orders that indicate interlaced content warranting software deinterlacing.
     static let interlacedFieldOrders: Set<AVFieldOrder> = [
         AV_FIELD_TT, AV_FIELD_BB, AV_FIELD_TB, AV_FIELD_BT
     ]
 
+    /// Whether the Profile 7 dual-layer route is both requested and possible, which is everything that
+    /// decides it except the stream's `el_type`. `requiresSoftwarePath` adds the FEL condition; the load
+    /// asks this one first, so the `el_type` probe (a packet scan and a seek) only runs when its answer
+    /// can change the route. A nil `canHardwareDecode` assumes hardware decode.
+    static func dualLayerRouteIsWanted(
+        codecID: AVCodecID,
+        dvProfile: Int?,
+        dolbyVisionHandling: DolbyVisionHandling,
+        preferDualLayerDolbyVision: Bool,
+        canHardwareDecode: (() -> Bool)?
+    ) -> Bool {
+        guard codecID == AV_CODEC_ID_HEVC, dvProfile == 7,
+              preferDualLayerDolbyVision, DualLayerRouteDecision.isBuiltIn,
+              dolbyVisionHandling == .automatic else { return false }
+        return canHardwareDecode?() ?? true
+    }
+
     /// True when a video codec must use the software decode path (SoftwarePlaybackHost) instead of
     /// native AVPlayer. `av1Available` is `VTCapabilityProbe.av1Available` (HW AV1 decode support).
+    /// Evaluated only for AV1; registering its decoder must not delay unrelated formats.
     /// #150: `spsIndicatesInterlaced` (SPS frame_mbs_only_flag == 0) breaks the tie when the demuxer's
     /// field_order probe stays UNKNOWN; a concrete PROGRESSIVE probe analyzed actual frames and wins.
     /// A false positive costs an unnecessary SW decode (deint=interlaced passes progressive frames
@@ -30,15 +56,36 @@ enum VideoRoutingPolicy {
     static func requiresSoftwarePath(
         codecID: AVCodecID,
         fieldOrder: AVFieldOrder,
-        av1Available: Bool,
+        av1Available: @autoclosure () -> Bool,
         spsIndicatesInterlaced: Bool = false,
-        stereo3DType: AVStereo3DType? = nil
+        stereo3DType: AVStereo3DType? = nil,
+        dvProfile: Int? = nil,
+        dolbyVisionHandling: DolbyVisionHandling = .automatic,
+        preferDualLayerDolbyVision: Bool = false,
+        canHardwareDecode: (() -> Bool)? = nil,
+        elType: String? = nil
     ) -> Bool {
+        // Profile 7 FEL dual-layer Metal reconstruction routes to the software host pipeline
+        // when preferDualLayerDolbyVision is enabled, dolbyVisionHandling is .automatic, and hardware decode is confirmed (or assumed true if closure
+        // not provided).
+        // Only elType == "FEL" routes to software; MEL, nil, or unknown stay native
+        // (the 8.1 conversion where the display takes Dolby Vision, the HDR10 base layer where it does
+        // not; the conversion is lossless only for MEL).
+        // If dolbyVisionHandling is .baseLayerOnly, it also stays native (HDR10 base layer).
+        if codecID == AV_CODEC_ID_HEVC, dvProfile == 7 {
+            return elType == "FEL" && dualLayerRouteIsWanted(
+                codecID: codecID,
+                dvProfile: dvProfile,
+                dolbyVisionHandling: dolbyVisionHandling,
+                preferDualLayerDolbyVision: preferDualLayerDolbyVision,
+                canHardwareDecode: canHardwareDecode
+            )
+        }
         switch codecID {
         case AV_CODEC_ID_NONE, AV_CODEC_ID_HEVC:
             return false
         case AV_CODEC_ID_AV1:
-            return !av1Available
+            return !av1Available()
         case AV_CODEC_ID_H264:
             if routesSoftwareForMultiviewCarriage(codecID: codecID, stereo3DType: stereo3DType) {
                 return true
@@ -88,6 +135,53 @@ enum VideoRoutingPolicy {
         return fieldOrder == AV_FIELD_UNKNOWN && spsIndicatesInterlaced
     }
 
+    /// AE#1070: true when interlaced H.264 that the declared-interlace rule alone sends to software
+    /// should take the native route instead, because a wireless AirPlay receiver that shows video holds
+    /// the route. The software host's layer stays on the device, so the receiver would get sound only;
+    /// native hands it the stream, at the cost of this device's deinterlacer.
+    static func declaredInterlaceYieldsToAirPlayReceiver(
+        declaredInterlaceRoutesSoftware: Bool,
+        airPlayVideoReceiver: Bool
+    ) -> Bool {
+        declaredInterlaceRoutesSoftware && airPlayVideoReceiver
+    }
+
+    /// Hardware deinterlace setup is unrelated to progressive software codecs such as VP8/VP9/AV1.
+    /// Start that relatively expensive Metal/VideoToolbox warm-up only when probe metadata says the
+    /// source can actually enter the deinterlacer.
+    static func requiresDeinterlaceWarmup(
+        codecID: AVCodecID,
+        fieldOrder: AVFieldOrder,
+        spsIndicatesInterlaced: Bool = false
+    ) -> Bool {
+        // The decoder can deinterlace any codec whose frames carry the interlaced flag.
+        // Concrete probe evidence also covers DV, MPEG-1, H.263 and interlaced ProRes.
+        // A progressive declaration skips speculative work. If later mixed-cadence frames are
+        // interlaced, DeinterlaceFilter still builds its graph on demand at that first frame.
+        if interlacedFieldOrders.contains(fieldOrder) { return true }
+        switch codecID {
+        case AV_CODEC_ID_H264:
+            return fieldOrder == AV_FIELD_UNKNOWN && spsIndicatesInterlaced
+        case AV_CODEC_ID_MPEG4, AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_VC1:
+            // Shallow/live probes often leave legacy codecs UNKNOWN even though decoded frames later
+            // carry AV_FRAME_FLAG_INTERLACED. Warm conservatively for those codecs so the first such
+            // frame does not have to build the Metal/VideoToolbox graph inline.
+            return fieldOrder != AV_FIELD_PROGRESSIVE
+        default:
+            return false
+        }
+    }
+
+    /// The same SPS tie-breaker for the initial probe and a reopened disc title. A concrete field
+    /// order wins; no borrowed codec-parameter storage escapes this synchronous classification.
+    static func spsIndicatesInterlaced(codecParameters: UnsafePointer<AVCodecParameters>) -> Bool {
+        let parameters = codecParameters.pointee
+        guard parameters.codec_id == AV_CODEC_ID_H264, parameters.field_order == AV_FIELD_UNKNOWN,
+              let extradata = parameters.extradata, parameters.extradata_size > 0 else { return false }
+        let bytes = Array(UnsafeBufferPointer(start: extradata, count: Int(parameters.extradata_size)))
+        return spsIndicatesInterlaced(extradata: bytes)
+    }
+
     /// #150: pure extradata classifier feeding `spsIndicatesInterlaced`. Accepts Annex-B (MPEG-TS) and
     /// avcC (MP4/MKV) extradata; anything unparseable classifies as not-interlaced so a missing or
     /// malformed config never forces the software path.
@@ -107,21 +201,66 @@ enum VideoRoutingPolicy {
     /// #176: HEVC DV Profile 5 bypasses the gate entirely. The probe builds a plain-HEVC format description
     /// from the raw hvcC, which is not what the native path plays (dvh1 + dvcC, decoded by Apple's DV
     /// decoder), so a probe rejection there is not evidence the dvh1 route fails. And P5 has no compatible
-    /// base layer: libavcodec decodes its IPT-PQ-c2 signal as YCbCr (green/purple cast), so the software
-    /// path is never a correct fallback for it. P7 / P8.x keep the gate; their base layer is standard
+    /// base layer: libavcodec decodes its IPT-PQ-c2 signal as YCbCr (green/purple cast), so it
+    /// is never a correct fallback for it. P7 / P8.x keep the gate; their base layer is standard
     /// Main10 that the software path decodes with correct color.
+    ///
+    /// H.264 whose chroma is not 4:2:0 goes to software ahead of the probe where the native path does not
+    /// render it (`nativeRendersNon420H264`). Measured on an Apple TV 4K: H.264 High 4:4:4 Predictive at
+    /// 720x406, `canHardwareDecode -> true`, `dispatch: codec=27 → native`, the item `readyToPlay` and
+    /// playing, and `isReadyForDisplay` only 33.5 s later; libavcodec decodes the same file in real time.
     static func forcesSoftwareForUndecodableFormat(
         codecID: AVCodecID,
         dvProfile: Int?,
+        h264Profile: Int32 = AV_PROFILE_UNKNOWN,
+        pixelFormat: Int32 = -1,
+        nativeRendersNon420H264: Bool = VideoRoutingPolicy.nativeRendersNon420H264,
         canHardwareDecode: () -> Bool
     ) -> Bool {
         switch codecID {
-        case AV_CODEC_ID_HEVC where dvProfile == 5:
+        case AV_CODEC_ID_HEVC where hevcDolbyVisionHasIPTBase(dvProfile):
             return false
+        case AV_CODEC_ID_H264 where routesH264AheadOfProbe(
+            profile: h264Profile, pixelFormat: pixelFormat, nativeRendersNon420H264: nativeRendersNon420H264):
+            return true
         case AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_AV1:
             return !canHardwareDecode()
         default:
             return false
+        }
+    }
+
+    /// Whether the native path puts H.264 High 4:2:2 / High 4:4:4 on screen in time. Measured false on an
+    /// Apple TV 4K (A10X), although VideoToolbox builds a hardware session for the config record. Only tvOS
+    /// is ruled out; every other platform keeps the probe's answer, which is what the gate asked before.
+    #if os(tvOS)
+    static let nativeRendersNon420H264 = false
+    #else
+    static let nativeRendersNon420H264 = true
+    #endif
+
+    /// Whether the tvOS rule sends this H.264 stream to software without asking the probe. The load uses it
+    /// to skip the AE#348 re-ask after the panel settles, which only a probe answer needs.
+    static func routesH264AheadOfProbe(
+        profile: Int32, pixelFormat: Int32 = -1,
+        nativeRendersNon420H264: Bool = VideoRoutingPolicy.nativeRendersNon420H264
+    ) -> Bool {
+        !nativeRendersNon420H264 && h264ChromaIsNot420(profile: profile, pixelFormat: pixelFormat)
+    }
+
+    /// Whether H.264 carries 4:2:2 or 4:4:4 chroma. The pixel format decides when the probe found one:
+    /// x264 writes High 4:4:4 Predictive (244) for lossless 4:2:0 too, and High 4:2:2 (122) can carry 4:2:0.
+    /// Without a pixel format the profile stands in: 122, 244 and CAVLC 4:4:4 Intra (44), with or without
+    /// libavcodec's Intra flag (`AV_PROFILE_H264_INTRA`, 0x800). An unknown profile keeps the probe's answer.
+    static func h264ChromaIsNot420(profile: Int32, pixelFormat: Int32 = -1) -> Bool {
+        if pixelFormat >= 0, let desc = av_pix_fmt_desc_get(AVPixelFormat(rawValue: pixelFormat)) {
+            return desc.pointee.nb_components >= 3
+                && (desc.pointee.log2_chroma_w != 1 || desc.pointee.log2_chroma_h != 1)
+        }
+        guard profile >= 0 else { return false }
+        switch profile & ~0x800 {
+        case 122, 244, 44: return true
+        default: return false
         }
     }
 
@@ -132,6 +271,13 @@ enum VideoRoutingPolicy {
     /// wherever hardware AV1 is missing entirely.
     static func consultsUndecodableFormatGate(codecID: AVCodecID, isLive: Bool) -> Bool {
         !isLive || codecID == AV_CODEC_ID_AV1
+    }
+
+    /// AE#1144: hardware AV1 is used where the device has it, except on tvOS unless a host lifted the
+    /// hold for a measurement (`AetherEngine.usesHardwareAV1OnTVOS`). Pure so the matrix is testable on
+    /// a Mac, which never compiles the tvOS branch of `VTCapabilityProbe.av1HardwareUsable`.
+    static func usesHardwareAV1(hardwareDecodeSupported: Bool, isTVOS: Bool, allowedOnTVOS: Bool) -> Bool {
+        hardwareDecodeSupported && (!isTVOS || allowedOnTVOS)
     }
 
     /// Audit HLS-5: Apple's hardware AV1 decoders (A17 Pro, M3 and later) decode Main profile only,
@@ -157,8 +303,8 @@ enum VideoRoutingPolicy {
     /// screen and does not exist. The host's evidence is only ever "this native session is not
     /// decoding", never "this software session should be native".
     ///
-    /// This does NOT suspend the guards that run after the routing decision. A source whose only
-    /// signal is IPT-PQ-c2 still fails the load through `softwarePathCannotRepresent`, and a
+    /// This does NOT suspend the guards that run after the routing decision. A Dolby Vision
+    /// source the software host cannot show still fails the load through `softwarePathCannotRepresent`, and a
     /// demuxed-audio live source still fails rather than playing silent: an override says which host
     /// serves the session, not what that host is able to represent.
     static func usesSoftwarePath(routedSoftware: Bool, preferred: DecodePath) -> Bool {
@@ -168,18 +314,46 @@ enum VideoRoutingPolicy {
         }
     }
 
-    /// #176 follow-up: DV variants whose only signal is IPT-PQ-c2 (no compatible base layer) cannot be
-    /// color-correctly decoded by the software path: libavcodec / dav1d hand the IPT signal on as YCbCr,
-    /// which renders with a green/purple cast. That is HEVC P5 and AV1 P10.0 (compat 0). P7 / P8.x /
-    /// P10.1 / P10.2 / P10.4 base layers are self-contained HDR10 / SDR / HLG and stay software-eligible.
-    /// Consulted after the final routing decision; a true here fails the load instead of playing wrong color
-    /// (AV1 P10.0 without HW AV1 has no native fallback, HEVC P5 reaches software only off forward-only
-    /// sources the native path cannot serve).
+    /// A URL source that turned out forward-only (the origin ignores `Range` and names no length, so
+    /// the reader could only stream it front to back) is served the way a declared sequential origin
+    /// is, when its container states a duration: native path, one linear pass, seeks only inside the resident tail (AE#958).
+    /// The software path it used to take cannot seek on such a source either, so the promotion costs
+    /// nothing it had, and it buys what only the native path has: hardware decode, AVPlayer's
+    /// buffering, and a picture on an AirPlay receiver (the software host renders on the device,
+    /// only its audio follows the route).
+    ///
+    /// Only when the routing had already chosen native and the host did not ask for software, so
+    /// the promotion never moves a session between hosts on its own. A custom reader is the host's
+    /// to describe. Without a duration the segment plan has nothing to stride over, so that source
+    /// keeps the software path.
+    static func promotesForwardOnlySourceToSequential(
+        isSourceSeekable: Bool,
+        isLive: Bool,
+        declaredSequential: Bool,
+        isCustomSource: Bool,
+        routedSoftware: Bool,
+        preferred: DecodePath,
+        containerDurationSeconds: Double
+    ) -> Bool {
+        !isSourceSeekable && !isLive && !declaredSequential && !isCustomSource
+            && !routedSoftware && preferred == .automatic
+            && containerDurationSeconds.isFinite && containerDurationSeconds > 0
+    }
+
+    /// #176 follow-up: a Dolby Vision source whose only signal is IPT-PQ-c2 needs its RPU on the frame, or the
+    /// compositor reads the IPT as YCbCr and the picture is green and purple. HEVC Profile 5 gets it from
+    /// VideoToolbox (`HEVCDolbyVision`), so it needs a hardware session on the software host: without one,
+    /// libavcodec would decode it and drop the RPU. AV1 10.0 gets it from the engine on any decoder
+    /// (`AV1DolbyVisionRPU`). Profile 20 (3D) has no such route. Every other profile has a base layer.
+    /// Consulted after the final routing decision; a true here fails the load instead of playing wrong color.
+    ///
+    /// - `opensProfile5`: `HEVCDolbyVision.opensProfile5` for this stream.
     static func softwarePathCannotRepresent(
         codecID: AVCodecID,
         dvProfile: Int?,
         dvBlCompatID: Int?,
-        presentsDolbyVisionBaseLayer: Bool = false
+        presentsDolbyVisionBaseLayer: Bool = false,
+        opensProfile5: Bool
     ) -> Bool {
         // The base-layer route exists for a record the VUI contradicts, and it is only taken when the
         // VUI names a YCbCr base (`dolbyVisionBaseLayerIsPresentable`), so the IPT class this guard
@@ -187,11 +361,25 @@ enum VideoRoutingPolicy {
         if presentsDolbyVisionBaseLayer { return false }
         switch codecID {
         case AV_CODEC_ID_HEVC:
-            return dvProfile == 5
-        case AV_CODEC_ID_AV1:
-            return dvProfile == 10 && dvBlCompatID == 0
+            return dvProfile == 20 || (dvProfile == 5 && !opensProfile5)
         default:
             return false
+        }
+    }
+
+    /// Whether the decoded picture is IPT, which only the system's Dolby Vision display management turns into
+    /// colours. For a consumer that has none, like the AirPlay transcoder.
+    static func decodesToIPT(
+        codecID: AVCodecID,
+        dvProfile: Int?,
+        dvBlCompatID: Int?,
+        presentsDolbyVisionBaseLayer: Bool = false
+    ) -> Bool {
+        if presentsDolbyVisionBaseLayer { return false }
+        switch codecID {
+        case AV_CODEC_ID_HEVC: return hevcDolbyVisionHasIPTBase(dvProfile)
+        case AV_CODEC_ID_AV1: return dvProfile == 10 && dvBlCompatID == 0
+        default: return false
         }
     }
 
@@ -204,7 +392,7 @@ enum VideoRoutingPolicy {
     /// display criteria, the engine already serving that base layer as plain `hvc1` / `av01` (the
     /// predicate table in `DolbyVisionBaseLayerTests` pins that). Profile 5 and AV1 Profile 10.0 say the
     /// opposite: compatibility 0 is IPT-PQ-c2, a signal no YCbCr pipeline can show, which is why the
-    /// software path refuses them (#176). The VUI is the tie-breaker for that class. A genuine Profile 5
+    /// option does nothing for them. The VUI is the tie-breaker for that class. A genuine Profile 5
     /// leaves `matrix_coeffs` and `transfer_characteristics` unspecified because IPT has no VUI code
     /// point, so a Profile 5 record over a VUI that declares BT.2020 YCbCr with a PQ or HLG transfer is
     /// a container contradicting its own bitstream, and the bitstream is the half a decoder consumes.
@@ -247,6 +435,37 @@ enum VideoRoutingPolicy {
         let hdrTransfer = colorTransfer == AVCOL_TRC_SMPTE2084 || colorTransfer == AVCOL_TRC_ARIB_STD_B67
         let ycbcrMatrix = colorMatrix == AVCOL_SPC_BT2020_NCL || colorMatrix == AVCOL_SPC_BT2020_CL
         return hdrTransfer && ycbcrMatrix
+    }
+
+    /// The `[AetherEngine] dolbyVisionHandling=` line for a Dolby Vision source, or nil for `.automatic`,
+    /// which changes nothing. Says which way the option resolved (AE#1157) and whether the base layer is
+    /// shown, so a log tells a Profile 7-only choice that passed a title by from one that took it.
+    static func dolbyVisionHandlingLogLine(
+        option: DolbyVisionHandling,
+        routedProfile: Int?,
+        blCompatID: Int?,
+        presentsBaseLayer: Bool
+    ) -> String? {
+        let source = routedProfile.map { "DV Profile \($0)" } ?? "DV source without a profile record"
+        switch option.resolved(forDolbyVisionProfile: routedProfile) {
+        case .baseLayerOnly:
+            let resolution = option == .baseLayerOnly ? "" : " resolved to baseLayerOnly"
+            if presentsBaseLayer {
+                return "[AetherEngine] dolbyVisionHandling=\(option.rawValue)\(resolution): \(source) "
+                    + "presents its base layer; the format clamp and the criteria request leave Dolby Vision "
+                    + "unclaimed"
+            }
+            // Compatibility 0 is the IPT-PQ-c2 base the docs name; anything else simply has no base layer
+            // the engine can serve on its own (a codec other than HEVC or AV1).
+            let reason = blCompatID == 0 || blCompatID == nil
+                ? "(IPT-PQ-c2, VUI unspecified)" : "(not an HEVC / AV1 YCbCr HDR base)"
+            return "[AetherEngine] dolbyVisionHandling=\(option.rawValue)\(resolution) ignored: \(source) "
+                + "compat=\(blCompatID ?? 0) has no base layer to present \(reason); keeping the Dolby Vision route"
+        case .automatic, .baseLayerOnlyForProfile7:
+            guard option != .automatic else { return nil }
+            return "[AetherEngine] dolbyVisionHandling=\(option.rawValue) resolved to automatic: \(source) "
+                + "keeps its Dolby Vision route"
+        }
     }
 
     /// `LoadOptions.dolbyVisionHandling` resolved against the source: true when the host asked for the

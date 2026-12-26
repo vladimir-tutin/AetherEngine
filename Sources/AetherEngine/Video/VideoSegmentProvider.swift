@@ -6,17 +6,42 @@ import Foundation
 /// (HLS requirement; duplicates make AVFoundation collapse same-language renditions into one
 /// legible option), FORCED carries the container disposition into EXT-X-MEDIA. Built once at load
 /// by `AetherEngine.nativeSubtitleRenditionInfos(for:)`.
-struct NativeSubtitleRenditionInfo: Sendable, Equatable {
+/// AE#1049: one source audio track as the master's audio group lists it. Only the served track is
+/// in the variant; the rest are URI-less entries a viewer can pick from AVKit's audio menu.
+struct AudioRenditionChoice: Sendable, Equatable {
+    let trackID: Int
     let language: String?
     let name: String
+    let channels: Int
+}
+
+struct NativeSubtitleRenditionInfo: Sendable, Equatable {
+    /// The file's own tag. The published track list and the menu pick mapping read this one.
+    let language: String?
+    /// NAME as the master writes it, unique within the group (it may end in `invisibleSeparator`).
+    let name: String
     let isForced: Bool
+    var isHearingImpaired: Bool = false
+    /// AE#1252: LANGUAGE as the master writes it, when the title names a script or region the
+    /// file's tag leaves out. nil writes `language`.
+    var masterLanguage: String? = nil
+
+    /// AE#1252: appended to a NAME another rendition already holds. Zero width, so AVKit's menu
+    /// shows nothing of it, while AVFoundation keeps the options apart (measured, macOS 27).
+    static let invisibleSeparator = "\u{200B}"
+
+    /// The label AVKit shows: the NAME without the separator, plus the "SDH" it appends itself.
+    var displayName: String {
+        let visible = name.replacingOccurrences(of: Self.invisibleSeparator, with: "")
+        return isHearingImpaired ? "\(visible) SDH" : visible
+    }
 }
 
 // MARK: - Live window sizing
 
 /// Single source of truth for sliding live window size. Playlist firstVisible and cache evictBelow
 /// both read this so they can never drift (drift = playlist lists a segment the cache deleted, or vice versa).
-/// effectiveWindowSeconds = dvrWindowSeconds ?? liveOnlyFloorSeconds;
+/// effectiveWindowSeconds = dvrWindowSeconds clamped to [0, 1 day] ?? liveOnlyFloorSeconds;
 /// windowSegmentCount = max(minSafeSegments, ceil(effective / targetSegmentDurationSeconds)).
 struct LiveWindowSizing {
     /// Live-only floor: 60 s so disk and playlist stay finite even without DVR seek.
@@ -36,6 +61,12 @@ struct LiveWindowSizing {
     /// AE#443: the session's disk allowance (`HLSVideoEngine.sessionRetentionBudgetBytes`). 0 means
     /// "not stated", which leaves the sizing purely time-based, as it was.
     var retentionBudgetBytes: Int = 0
+    /// `LoadOptions.liveEdgeCushionSeconds`, already validated (`LiveEdgePolicy.edgeCushion`). The
+    /// window holds at least this plus `edgeCushionWindowMarginSeconds`, so the playhead it parks that
+    /// far back never sits at the segment the next slide evicts.
+    var edgeCushionSeconds: Double? = nil
+
+    static let edgeCushionWindowMarginSeconds: Double = 15
 
     /// Number of segments the playlist keeps visible (and the cache keeps
     /// resident). Clamped up to `minSafeSegments`.
@@ -58,9 +89,18 @@ struct LiveWindowSizing {
     /// has to: comparing the served count against a value that already carries the clamps would report
     /// every clamped window as unclamped.
     func requestedSegmentCount(observedSegmentDurationSeconds: Double?) -> Int {
-        let effective = dvrWindowSeconds ?? Self.liveOnlyFloorSeconds
+        let effective = max(Self.effectiveWindowSeconds(dvrWindowSeconds),
+                            edgeCushionSeconds.map { $0 + Self.edgeCushionWindowMarginSeconds } ?? 0)
         let divisor = max(max(0.5, targetSegmentDurationSeconds), observedSegmentDurationSeconds ?? 0)
         return Int(ceil(effective / divisor))
+    }
+
+    /// Audit SEG-107: the window is a host value, and `.infinity` ("keep everything"), NaN or anything
+    /// past `Int` trapped the conversion above. A day is far deeper than the playlist ceiling ever
+    /// serves, and keeps the log's `requested x cadence` product in range.
+    static func effectiveWindowSeconds(_ dvrWindowSeconds: Double?) -> Double {
+        guard let window = dvrWindowSeconds, !window.isNaN else { return liveOnlyFloorSeconds }
+        return min(max(window, 0), Double(LiveEdgePolicy.maxCoveredWholeSeconds))
     }
 
     /// AE#443: how many segments of the observed size the session's disk allowance holds.
@@ -103,6 +143,13 @@ enum LiveEdgePolicy {
     /// wall-clock deadline as the only shortcut. Read once, so a run cannot change arms midway.
     static let boundedStartFloorArmed =
         ProcessInfo.processInfo.environment["AETHER_BOUNDED_START_FLOOR"] == "1"
+
+    /// AE#686: #684's first-serve latch covers sources the engine cuts itself too, so AVPlayer's second
+    /// plain manifest request no longer waits out a second grace. On by default since the Apple TV A/B
+    /// (first picture 1.003 to 1.039 s sooner on every bounded start, no stall in 18 launches);
+    /// `AETHER_FIRST_SERVE_LATCH_ALL=0` restores the old gate for a comparison run. Read once.
+    static let firstServeLatchAllArmed =
+        ProcessInfo.processInfo.environment["AETHER_FIRST_SERVE_LATCH_ALL"] != "0"
 
     /// AVPlayer's unchanged-playlist patience: it tolerates a playlist that has not changed for this
     /// multiple of the served TARGETDURATION before drawing `-12888`. The one number the cadence floor
@@ -267,6 +314,66 @@ enum LiveEdgePolicy {
         wholeSecondsCovering(cadenceSeconds / unchangedPlaylistPatienceMultiplier)
     }
 
+    /// AE#684: the TARGETDURATION an ingested upstream's segment duration requires, which is the whole
+    /// of it and not `targetDurationForCadence`'s two thirds.
+    ///
+    /// The division by 1.5 is right for a measured gap because the meter hands over a robust maximum.
+    /// A segment duration is the other end of the distribution: the period the upstream delivers at
+    /// when nothing at all is late, since it cannot publish a segment before it has finished one. Every
+    /// real delivery is that period plus the upstream's jitter plus this reader's own reload interval
+    /// (half a segment, the RFC's), so a patience of exactly one period is under all of them. It only
+    /// looked covered while the served segments were the upstream's own, where `ceil(max EXTINF)` puts
+    /// the whole segment into the value anyway. `.fastZap` re-cuts each upstream segment at its GOPs,
+    /// that term then reads the GOP, and a 6 s upstream sealed at `ceil(6 / 1.5)` = 4: a 6.0 s patience
+    /// for deliveries measured in the field at 6.17 to 6.83 s, -12888 on the first one that also missed
+    /// a poll, a skipped reload after it and a stall with the content already listed.
+    ///
+    /// Re-cutting changes how finely the window is listed, not how often it changes, so the playlist
+    /// promises what a playlist of the upstream's segments would: at least their longest duration.
+    ///
+    /// Bounded by `upstreamSegmentSealCeilingSeconds`: above it the term stops growing and
+    /// `targetDurationForCadence` (two thirds of the segment) is the larger one again.
+    static func targetDurationForUpstreamSegment(_ segmentSeconds: Double) -> Int {
+        guard !segmentSeconds.isNaN else { return 0 }
+        return wholeSecondsCovering(Swift.min(segmentSeconds, upstreamSegmentSealCeilingSeconds))
+    }
+
+    /// AE#684: the longest upstream segment the seal takes whole.
+    ///
+    /// A holdback is `3 x` the value, and the live-only window is 60 s
+    /// (`LiveWindowSizing.liveOnlyFloorSeconds`): a 20 s segment taken whole would ask the client to
+    /// sit a whole window behind an edge that window can barely list. At 10, segments up to 10 s are
+    /// asked for whole and a 20 s one seals 14, as it did before the term existed. What is asked for
+    /// is then paid only as far as the join reaches (`targetDurationTheJoinCanPay`), and the join is
+    /// not deepened for it, so in practice a 10 s provider lands at 9. (The join's one addition,
+    /// `HLSPlaylistTracker.phaseEqualisedJoinDepth`, only lifts a tune to the depth another phase
+    /// of the same listing already takes.)
+    static let upstreamSegmentSealCeilingSeconds: Double = 10
+
+    /// AE#684: the upstream-segment seal, as far as the join can pay for it.
+    ///
+    /// A seal is a holdback of `3 x` itself, and a holdback the first window cannot hold is not
+    /// protection, it is a start the client spends waiting. The join is three upstream segments on
+    /// anything longer than about 5 s and stays that deep (one more would be one more download on
+    /// every zap, AE#678; the exception is an upstream whose segment lengths alternate, where a tune
+    /// is lifted to the depth its other phase already takes, 6 s / 4 s to four), and its last GOP
+    /// stays open until the next upstream delivery: three 6 s
+    /// segments are 18 s joined and 16 s cut, against the 18 s a seal of 6 asks for. So once the
+    /// reader has handed the whole join over and the cutter has nothing left to read, the seal is the
+    /// largest value that cut content covers, never under what it was without the upstream term and
+    /// never over the full one: 16 s pays for 5 (patience 7.5 s where the old rule gave 6.0 s), 28 s
+    /// of a 10 s provider for 9.
+    ///
+    /// Whether the join is spent is a FACT the reader states (`joinIsSpent`), not arithmetic on
+    /// EXTINF: a playlist that rounds its durations up (6.3 for 6 s of media) never adds up to what
+    /// was cut, and a tolerance on the sum decided every such start wrongly.
+    static func targetDurationTheJoinCanPay(full: Int, withoutUpstreamSegment base: Int,
+                                            finalizedSeconds: Double) -> Int {
+        guard finalizedSeconds.isFinite, finalizedSeconds > 0 else { return Swift.max(base, 0) }
+        let affordable = Int((servedSeconds(finalizedSeconds) / 3).rounded(.down))
+        return Swift.max(base, Swift.min(full, affordable))
+    }
+
     /// A duration as the playlist actually serves it: `#EXTINF` is written with `%.3f`, so a millisecond
     /// is the finest distinction any client can ever read, and nothing below it may decide anything.
     ///
@@ -330,30 +437,103 @@ enum LiveEdgePolicy {
     }
 
     /// Served `#EXT-X-TARGETDURATION`, in whole seconds: `>= ceil(max EXTINF)` (HLS requirement), floored
-    /// by `ceil(1.5 x cut target)` (widens AVPlayer's unchanged-playlist patience, anti -12888) and by
-    /// what the observed cadence needs to stay inside that patience. `cutTargetSeconds` /
-    /// `cadenceFloorSeconds` are nil for VOD/EVENT. Every term is taken at the resolution the playlist
-    /// serves (`servedSeconds`), so the value covers the EXTINFs the client is actually handed and no
-    /// sub-millisecond noise can buy a whole second of holdback.
+    /// by `ceil(1.5 x cut target)` (widens AVPlayer's unchanged-playlist patience, anti -12888), by
+    /// what the observed cadence needs to stay inside that patience, and by the longest segment an
+    /// ingested upstream delivers in (`targetDurationForUpstreamSegment`, AE#684). `cutTargetSeconds` /
+    /// `cadenceFloorSeconds` are nil for VOD/EVENT, `upstreamSegmentSeconds` for everything but an
+    /// ingest. Every term is taken at the resolution the playlist serves (`servedSeconds`), so the
+    /// value covers the EXTINFs the client is actually handed and no sub-millisecond noise can buy a
+    /// whole second of holdback.
+    ///
+    /// AE#670: `segmentsAreCutHere` adds `ceil(1.5 x max EXTINF)` where that headroom has no other source
+    /// (`gopHeadroomApplies`).
     static func targetDurationSeconds(maxSegmentDuration: Double,
                                       cutTargetSeconds: Double?,
-                                      cadenceFloorSeconds: Double?) -> Int {
+                                      cadenceFloorSeconds: Double?,
+                                      segmentsAreCutHere: Bool = false,
+                                      upstreamSegmentSeconds: Double? = nil) -> Int {
         var td = wholeSecondsCovering(max(1.0, maxSegmentDuration))
         if let cut = cutTargetSeconds { td = max(td, wholeSecondsCovering(cut * 1.5)) }
+        if gopHeadroomApplies(cutTargetSeconds: cutTargetSeconds, segmentsAreCutHere: segmentsAreCutHere) {
+            td = max(td, targetDurationForGOPHeadroom(maxSegmentDuration))
+        }
         if let floor = cadenceFloorSeconds { td = max(td, targetDurationForCadence(floor)) }
+        if let upstream = upstreamSegmentSeconds { td = max(td, targetDurationForUpstreamSegment(upstream)) }
         return td
     }
+
+    /// AE#670: does the sealed value need headroom over the GOPs seen so far?
+    ///
+    /// A cut target under a second never bounds a segment: the cutter waits for the next keyframe, so
+    /// every segment it cuts is one whole source GOP, and the value is sealed from the first few of them.
+    /// A broadcast's GOPs are not regular (reported: 1.0 to 2.4 s, sealed on three 1.000 s ones), and a
+    /// later longer one then breaks `EXTINF <= TD` and holds the playlist unchanged past AVPlayer's
+    /// patience. `.standard` has that headroom already in its `1.5 x cut target` floor, and an ingest
+    /// is bounded by the upstream segment its GOPs were cut from (`targetDurationForUpstreamSegment`;
+    /// AE#447 keeps TD 2 on 2.000 s ones), so only the engine's own sub-second cut needs it from the
+    /// segments.
+    static func gopHeadroomApplies(cutTargetSeconds: Double?, segmentsAreCutHere: Bool) -> Bool {
+        guard segmentsAreCutHere, let cut = cutTargetSeconds else { return false }
+        return cut < 1.0
+    }
+
+    /// AE#670: the smallest TARGETDURATION under which a GOP 1.5 x the longest seen would still be
+    /// served without fault: listed legally (RFC 8216 4.3.3.1 compares the EXTINF ROUNDED TO THE NEAREST
+    /// integer with TD) and finalized inside AVPlayer's `1.5 x TD` patience with
+    /// `gopHeadroomDeliveryMarginSeconds` to spare.
+    ///
+    /// Round 2: the first version took `ceil(1.5 x max EXTINF)`, which asks the virtual GOP for more than
+    /// any real segment is asked for and puts a cliff a millisecond wide into the seal. Reported on a
+    /// 59.94 fps source with 1.001 s GOPs: a 79-frame segment (1.318 s) sealed 2, an 80-frame one
+    /// (1.335 s, 2.002 x 1.5) sealed 3, a 9 s holdback a 6.6 s rebuild backlog could not hold, and the
+    /// first frame came 2.5 s later. Under TD 2 a GOP of 2.499 s still lists and leaves 0.5 s of patience,
+    /// so segments up to 1.666 s now seal 2, and the reporter's TD 2 sessions that later met 1.485 s ones
+    /// ran without a stall or -12888. Never above the first version: `round <= ceil`, and the patience
+    /// term only binds where the GOP is too short for the rounding to (TD 1 leaves a listed 1.5 x GOP no
+    /// patience at all, so 1.0 s GOPs keep their TD 2).
+    static func targetDurationForGOPHeadroom(_ maxSegmentSeconds: Double) -> Int {
+        guard maxSegmentSeconds.isFinite else { return wholeSecondsCovering(maxSegmentSeconds) }
+        let longerGOP = servedSeconds(maxSegmentSeconds * 1.5)
+        guard longerGOP > 0 else { return 0 }
+        let listed = wholeSecondsCovering(longerGOP.rounded(.toNearestOrAwayFromZero))
+        let patient = wholeSecondsCovering((longerGOP + gopHeadroomDeliveryMarginSeconds)
+                                           / unchangedPlaylistPatienceMultiplier)
+        return max(listed, patient)
+    }
+
+    /// AE#670 round 2: how long before AVPlayer's patience runs out a GOP 1.5 x the longest seen must
+    /// have been finalized. Half a second is what the first version already accepted for the 2.4 s GOP
+    /// it was reported for (TD 2, patience 3.0 s), so the relaxation gives up nothing that one kept.
+    static let gopHeadroomDeliveryMarginSeconds: Double = 0.5
 
     /// AVPlayer's default (and our explicitly advertised) live-edge holdback: `3 x TARGETDURATION`, the
     /// RFC 8216bis floor for `EXT-X-SERVER-CONTROL:HOLD-BACK`.
     static func holdBackSeconds(targetDuration: Int) -> Double { Double(3 * targetDuration) }
 
-    /// One observed segment duration gives a strict-realtime fastZap source one more chance to fill
-    /// naturally, while the clamp keeps the startup bound useful for unusually short or long GOPs.
-    static func fastZapDegradedGraceSeconds(
-        maxSegmentDuration: Double
-    ) -> TimeInterval {
-        min(2.0, max(0.5, maxSegmentDuration))
+    /// The holdback a session serves and builds its first window to: the RFC floor above, raised to a
+    /// host's `liveEdgeCushionSeconds` when that is deeper. Never below the floor, so a cushion cannot
+    /// buy back the stall-danger zone AE#189 closed.
+    static func holdBackSeconds(targetDuration: Int, edgeCushionSeconds: Double?) -> Double {
+        max(holdBackSeconds(targetDuration: targetDuration), edgeCushionSeconds ?? 0)
+    }
+
+    /// Ceiling on `LoadOptions.liveEdgeCushionSeconds`: the software join lead's own bound
+    /// (`SoftwareLiveHoldback.maximumLeadSeconds`), and with the window margin it still fits the
+    /// 60 s live-only window.
+    static let maximumEdgeCushionSeconds: Double = 45
+
+    /// `LoadOptions.liveEdgeCushionSeconds` as the engine uses it: nil unless finite and positive,
+    /// clamped to `maximumEdgeCushionSeconds`.
+    static func edgeCushion(_ requested: Double?) -> Double? {
+        guard let requested, requested.isFinite, requested > 0 else { return nil }
+        return min(requested, maximumEdgeCushionSeconds)
+    }
+
+    /// How long the first live manifest may be held. The historical 30 s, extended for a cushion a
+    /// strict-realtime origin can only fill at 1x, so a deep cushion is not cut short by the deadline
+    /// it was asked to wait for.
+    static func firstServeTimeoutSeconds(edgeCushionSeconds: Double?) -> TimeInterval {
+        max(30, (edgeCushionSeconds ?? 0) + 15)
     }
 
     /// First-serve gate: hold the first live manifest until the window carries at least the live-edge
@@ -369,22 +549,27 @@ enum LiveEdgePolicy {
                                         maxSegmentDuration: Double,
                                         cutTargetSeconds: Double?,
                                         cadenceFloorSeconds: Double?,
-                                        windowSegmentCount: Int) -> Bool {
+                                        segmentsAreCutHere: Bool = false,
+                                        windowSegmentCount: Int,
+                                        edgeCushionSeconds: Double? = nil) -> Bool {
         let td = targetDurationSeconds(maxSegmentDuration: maxSegmentDuration,
                                        cutTargetSeconds: cutTargetSeconds,
-                                       cadenceFloorSeconds: cadenceFloorSeconds)
+                                       cadenceFloorSeconds: cadenceFloorSeconds,
+                                       segmentsAreCutHere: segmentsAreCutHere)
         return startupCushionSatisfied(
             segmentCount: segmentCount,
             summedDurationSeconds: summedDurationSeconds,
             targetDuration: td,
-            windowSegmentCount: windowSegmentCount
+            windowSegmentCount: windowSegmentCount,
+            edgeCushionSeconds: edgeCushionSeconds
         )
     }
 
     static func startupCushionSatisfied(segmentCount: Int,
                                         summedDurationSeconds: Double,
                                         targetDuration: Int,
-                                        windowSegmentCount: Int) -> Bool {
+                                        windowSegmentCount: Int,
+                                        edgeCushionSeconds: Double? = nil) -> Bool {
         guard segmentCount >= minStartupSegments else { return false }
         if segmentCount >= windowSegmentCount { return true }
         // Judged at the served resolution too, or the depth check disagrees with the value it is checking
@@ -392,7 +577,8 @@ enum LiveEdgePolicy {
         // 6.0 for some first-segment starts and to a hair under it for others (a first start of 0.030 s
         // lands short, the reporter's 0.060 s does not), and the gate would then hold for a fourth
         // segment it does not need, a full extra segment duration, on some sessions and not others.
-        return servedSeconds(summedDurationSeconds) >= holdBackSeconds(targetDuration: targetDuration)
+        return servedSeconds(summedDurationSeconds)
+            >= holdBackSeconds(targetDuration: targetDuration, edgeCushionSeconds: edgeCushionSeconds)
     }
 
     /// AE#374: the first live manifest's own account of what it cost, for the log.
@@ -405,8 +591,9 @@ enum LiveEdgePolicy {
     static func firstServeAccount(waitedSeconds: TimeInterval,
                                   segmentCount: Int,
                                   summedDurationSeconds: Double,
-                                  targetDuration: Int) -> String {
-        let holdBack = holdBackSeconds(targetDuration: targetDuration)
+                                  targetDuration: Int,
+                                  edgeCushionSeconds: Double? = nil) -> String {
+        let holdBack = holdBackSeconds(targetDuration: targetDuration, edgeCushionSeconds: edgeCushionSeconds)
         let reached = servedSeconds(summedDurationSeconds) >= holdBack ? ">=" : "<"
         return "first live manifest served after \(seconds(waitedSeconds))s: "
             + "\(segmentCount) segments / \(seconds(summedDurationSeconds))s "
@@ -510,11 +697,34 @@ enum CadenceFloorTerm {
 /// line why the session will hold this value for its whole life. Every term but `selfReported` feeds
 /// the max; `selfReported` is what the upstream CLAIMED, printed beside what was measured.
 struct LiveTargetDurationDerivation {
-    let value: Int
+    var value: Int
     let maxSegmentDuration: Double
     let cutTargetFloor: Double?
+    var gopHeadroomApplies = false
     let cadenceFloor: CadenceFloorTerm
+    /// AE#684: the longest segment an ingested upstream has served, nil off the ingest path.
+    var upstreamSegment: Double? = nil
+    /// AE#684 review: set when the join could not pay for the full upstream-segment seal: what it
+    /// held, what of that is cut, and the value the terms alone would have sealed.
+    var joinBound: (backlogSeconds: Double, finalizedSeconds: Double, full: Int)? = nil
     let selfReported: Double?
+
+    /// The upstream-segment term as both seal lines state it, nil off the ingest path.
+    var upstreamSegmentAccount: String? {
+        guard let upstreamSegment else { return nil }
+        var text = "upstream segment \(LiveEdgePolicy.seconds(upstreamSegment))s "
+            + "(one delivery, however finely it is cut here"
+        if upstreamSegment > LiveEdgePolicy.upstreamSegmentSealCeilingSeconds {
+            text += ", taken up to \(LiveEdgePolicy.seconds(LiveEdgePolicy.upstreamSegmentSealCeilingSeconds))s"
+        }
+        text += ")"
+        if let joinBound {
+            text += ", of which the join pays \(value)s of \(joinBound.full)s "
+                + "(\(LiveEdgePolicy.seconds(joinBound.finalizedSeconds))s cut of the "
+                + "\(LiveEdgePolicy.seconds(joinBound.backlogSeconds))s it listed)"
+        }
+        return text
+    }
 
     /// One line, in the order the terms are maxed. Reads as an argument for the number it reports.
     var account: String {
@@ -522,7 +732,13 @@ struct LiveTargetDurationDerivation {
         if let cutTargetFloor {
             terms.append("1.5 x cut target \(LiveEdgePolicy.seconds(cutTargetFloor * 1.5))s")
         }
+        if gopHeadroomApplies {
+            terms.append("1.5 x max EXTINF \(LiveEdgePolicy.seconds(maxSegmentDuration * 1.5))s "
+                + "needs \(LiveEdgePolicy.targetDurationForGOPHeadroom(maxSegmentDuration))s "
+                + "(each segment is one whole GOP)")
+        }
         terms.append(cadenceFloor.account)
+        if let upstreamSegmentAccount { terms.append(upstreamSegmentAccount) }
         let claim = selfReported.map {
             "; upstream advertises \(LiveEdgePolicy.seconds($0))s (reported, not used)"
         } ?? ""
@@ -533,6 +749,10 @@ struct LiveTargetDurationDerivation {
 }
 
 struct LiveTargetDurationSeal {
+    static func accepts(_ duration: Double, target: Int) -> Bool {
+        // Compare the EXTINF value actually serialized, including its millisecond rounding.
+        duration.isFinite && duration >= 0 && ((duration * 1_000).rounded() / 1_000).rounded() <= Double(target)
+    }
     private(set) var value: Int?
     private var didLogUpwardDrift = false
 
@@ -559,19 +779,147 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     private let cache: SegmentCache
     /// Immutable for VOD; grows under stateLock for live (producer appends via appendLiveSegment).
     private var segments: [HLSVideoEngine.Segment]
+    private let iFrameSourceLock = NSLock()
+    private var _iFrameSource: IFrameSegmentSource?
     private let isLive: Bool
+    /// `LoadOptions.progressiveSegmentDelivery`, read for VOD only (see `fetchesProgressively`).
+    private let servesSegmentsProgressively: Bool
     /// Sequential-origin session: playlist grows with finalized real durations (see _seqDurations).
     private let sequentialAppendPlaylist: Bool
     /// Drives both playlist firstVisible and cache eviction cutoff so they never drift.
-    private let liveWindowSizing: LiveWindowSizing
+    private let baseLiveWindowSizing: LiveWindowSizing
+    private let nativeLiveDVRPolicy: LiveDVRRetentionPolicy?
+    private var liveWindowSizing: LiveWindowSizing {
+        guard let limits = nativeLiveDVRPolicy?.snapshot else { return baseLiveWindowSizing }
+        return LiveWindowSizing(targetSegmentDurationSeconds: baseLiveWindowSizing.targetSegmentDurationSeconds,
+                                dvrWindowSeconds: limits.windowSeconds, retentionBudgetBytes: limits.retentionBytes,
+                                edgeCushionSeconds: baseLiveWindowSizing.edgeCushionSeconds)
+    }
+
+    /// Reconcile playlist and cache off the caller's actor; this never rebuilds the source/player.
+    func applyNativeLiveDVRRetention() {
+        guard isLive, nativeLiveDVRPolicy?.snapshot != nil else { return }
+        cache.applyNativeLiveRetentionFloor(notePlaylistBuild().firstVisible)
+    }
+    /// `LoadOptions.liveEdgeCushionSeconds`, carried by the window sizing that already holds room for it,
+    /// raised to the burst holdback once the first serve found a raw source that delivers in bursts.
+    var liveEdgeCushionSeconds: Double? {
+        let burst = burstLock.withLock { _burstHoldbackSeconds }
+        guard let burst else { return baseLiveWindowSizing.edgeCushionSeconds }
+        return max(baseLiveWindowSizing.edgeCushionSeconds ?? 0, burst)
+    }
+
+    // MARK: - A raw live source that delivers in bursts
+
+    /// Guards the burst state below. Its own lock: `liveEdgeCushionSeconds` is read from inside and
+    /// outside `stateLock`.
+    private let burstLock = NSLock()
+    private var _burstHoldbackSeconds: Double?
+    private var _burstProbeArmed = false
+    private var _rememberedBurstUnit: Double?
+    private var _burstMeter = LiveBurstCadenceMeter()
+    private var _recordedContinuous = false
+    private var _liveCadenceOrigin: String?
+
+    /// A raw live source (no ingest) learns how its origin delivers: the cutter's read head feeds a
+    /// `LiveBurstCadenceMeter`, and what it measures goes to `LiveSourceCadenceMemory`. An origin
+    /// remembered as bursting serves the holdback its unit asks on every join, a rejoin after a stall
+    /// included. `probes` is set for an initial join: an unknown origin is then judged at the first serve, once its connect backlog has landed
+    /// (`connectBacklogHoldsServe`). One that is no longer flowing then serves the holdback of
+    /// `SoftwareLiveHoldback.assumedBurstUnitSeconds`, so its first burst does not find AVPlayer dry.
+    func armBurstJoin(origin: String?, probes: Bool) {
+        guard isLive, liveCadencePolicy == nil else { return }
+        let verdict = LiveSourceCadenceMemory.shared.verdict(for: origin)
+        burstLock.withLock {
+            _liveCadenceOrigin = origin
+            switch verdict {
+            case .bursts(let unit)?: _rememberedBurstUnit = unit
+            case .continuous?: break
+            case nil: _burstProbeArmed = probes
+            }
+        }
+    }
+
+    /// Whether the first serve waits for the connect backlog to land: to tell a bursting source, or, for
+    /// an origin remembered as bursting, so the raised HOLD-BACK is measured from the landed backlog.
+    /// Served while it still lands, the window is shorter than the holdback, AVPlayer starts at its head,
+    /// and the rest lands ahead of the playhead: measured 30 s behind instead of 16 s.
+    var burstProbeArmed: Bool { burstLock.withLock { _burstProbeArmed || _rememberedBurstUnit != nil } }
+
+    /// The holdback the first serve settled on for a bursting source, nil for a continuous one.
+    var burstHoldbackSeconds: Double? { burstLock.withLock { _burstHoldbackSeconds } }
+
+    /// Called once, when the first serve seals its TARGETDURATION.
+    private func decideBurstHoldback(targetDuration: Int) {
+        stateLock.lock()
+        let rate = _liveReadHead.rateSinceSample(olderThan: LiveEdgePolicy.connectBacklogCalmWindowSeconds,
+                                                 now: _readHeadClock())
+        stateLock.unlock()
+        let decided: (unit: Double, why: String)? = burstLock.withLock {
+            if let unit = _rememberedBurstUnit { return (unit, "origin remembered as bursting") }
+            guard _burstProbeArmed else { return nil }
+            _burstProbeArmed = false
+            guard let rate, rate.isFinite, rate < SoftwareLiveJoinPolicy.flowingGrowthRatio else { return nil }
+            return (SoftwareLiveHoldback.assumedBurstUnitSeconds,
+                    "source read \(String(format: "%.1f", rate))x once its connect backlog landed")
+        }
+        guard let decided else { return }
+        let holdback = LiveEdgePolicy.burstHoldBackSeconds(unitSeconds: decided.unit, targetDuration: targetDuration)
+        burstLock.withLock { _burstHoldbackSeconds = holdback }
+        EngineLog.emit("[HLSVideoEngine] live source delivers in bursts (\(decided.why)): "
+                       + "HOLD-BACK raised to \(LiveEdgePolicy.seconds(holdback))s for a "
+                       + "\(LiveEdgePolicy.seconds(decided.unit))s unit", category: .session)
+    }
+
+    /// The cutter's read head, for the burst meter. Records what the origin showed.
+    private func noteBurstReadHead(ptsSeconds: Double, at now: TimeInterval) {
+        let (origin, gapUnit, continuous) = burstLock.withLock { () -> (String?, Double?, Bool) in
+            guard _liveCadenceOrigin != nil else { return (nil, nil, false) }
+            let gap = _burstMeter.observe(pts: ptsSeconds, at: now)
+            var continuous = false
+            if !_recordedContinuous, !_burstMeter.hasMeasuredGap,
+               _burstMeter.steadySeconds(at: now) >= LiveBurstCadenceMeter.continuousProofSeconds {
+                _recordedContinuous = true
+                continuous = true
+            }
+            let repeated = gap != nil && _burstMeter.hasRepeatedGap
+            return (_liveCadenceOrigin, repeated ? _burstMeter.deliveryUnitSeconds : nil, continuous)
+        }
+        if let gapUnit { LiveSourceCadenceMemory.shared.learn(.bursts(gapUnit), for: origin) }
+        if continuous { LiveSourceCadenceMemory.shared.learn(.continuous, for: origin) }
+    }
     /// Only `.fastZap` sessions may serve a shallow first window after a bounded grace.
     private let allowsBoundedDegradedStart: Bool
+    /// 0 unless the host asked for a grace. The automatic one-segment grace this replaced cost every
+    /// raw TS start 1 to 2 s and bought only the absence of one harmless -16832 warning (measured on
+    /// 0.5, 1 and 2 s GOPs, strict-realtime and bursting origins alike, no rebuffer in either arm).
+    private let startupGraceSeconds: TimeInterval
+    private let singleSegmentStartupMinimumSeconds: TimeInterval?
+    /// Report the selected startup policy once per session, including repeat requests.
+    private var didLogStartupPolicy = false
     /// AE#594 arm B: skip the bounded branch, so the wait ends at the full holdback cushion or at the
     /// outer wall-clock deadline. Measurement arm, off unless the environment asks for it.
     private let boundedStartFloorsAtHoldback: Bool
+    /// AE#686: the first-serve latch also covers a source the engine cuts itself. The engine passes
+    /// `LiveEdgePolicy.firstServeLatchAllArmed`, on unless the environment opts out.
+    private let firstServeLatchCoversEngineCut: Bool
     /// AE#374: whether the first-serve gate has already reported the interval it held. Read and written
     /// only under `firstSegmentCondition`, inside `waitForFirstLiveSegment` and its two account helpers.
     private var didAccountForFirstServe = false
+    /// AE#686: whether the first repeat pass through the gate has been reported. Same lock.
+    private var didAccountForRepeatServe = false
+    /// AE#684: on an ingest the gate is a FIRST-serve gate. Every `/media.m3u8` request without an
+    /// `_HLS_msn` re-enters it, and AVPlayer opens a session with two of them back to back, so a
+    /// bounded start (served under the holdback, after its grace) held the second request for a
+    /// whole second grace: measured 2.012 s to the first manifest and 2.02 s more before `init.mp4`
+    /// was asked for. Read for ingest sessions only (see the gate); same lock as the flag above.
+    private var firstManifestServed = false
+    /// The connect-backlog hold in progress: when the gate admitted a window and held it (read-head
+    /// clock), and the note of the serve exit that admitted it. Once set the window stays admitted
+    /// until the hold ends. Read and written only under `firstSegmentCondition`, inside the gate.
+    private var connectBacklogHold: (startedAt: TimeInterval, admittingNote: String?)?
+    /// How the hold ended, or why the gate did not hold, for the first-serve line. Same lock.
+    private var connectBacklogHoldEnding: String?
     /// Host override for blocking-reload (`LoadOptions.liveBlockingReload`): nil = auto (observed policy for
     /// ingest, on by default for signal-less live), true/false = force. Wins over the policy (#167).
     private let blockingReloadOverride: Bool?
@@ -583,13 +931,30 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     private let supplementalCodecsString: String?
     private let resolution: (Int, Int)
     private let videoRange: HLSVideoRange
+    /// REQ-VIDEO-LAYOUT for a stereo session (`StereoVideoSignal.videoLayout`); nil for 2D.
+    private let videoLayout: String?
     private let frameRate: Double?
     private let hdcpLevel: String?
     private let sourceBitrate: Int64
+    private let sourcePeakBitrate: Int64?
+    private let bridgedAudioPeakBitrate: Int64
 
     /// AE#458: ISO 639-2/T of the ONE audio track muxed into the variant, for the master's
     /// EXT-X-MEDIA:TYPE=AUDIO tag. Nil for a source whose audio carries no resolvable language.
     private let audioLanguage: String?
+    /// AE#1049: every source audio track, uniquely named once for the whole session, and the one
+    /// served in the variant. Empty unless the host opted in with `LoadOptions.nativeAudioTrackMenu`.
+    private let audioMenuChoices: [AudioRenditionChoice]
+    private let servedAudioTrackID: Int
+    /// Channel count of the audio track as it is SERVED (the muxer's codecpar, so a bridged track
+    /// reports the encoder's layout, not the source's). Drives CHANNELS on the audio rendition.
+    private let audioChannelCount: Int?
+    /// The served audio is a stream-copied E-AC-3 JOC bitstream, i.e. the objects survived into the
+    /// segments. Only then may the rendition claim `"<n>/JOC"`; a JOC source that fell back to the
+    /// FLAC bridge has lost its objects and must advertise its bed count like any other track.
+    private let audioIsAtmosStreamCopy: Bool
+    /// Decides whether the init goes out without its JOC extension (`EAC3JOCObjectsProbe`).
+    private let jocObjectsProbe: EAC3JOCObjectsProbe?
 
     /// #15: native subtitle cue stores (one per text track) for the WebVTT rendition served to AVPlayer.
     /// Immutable references; each store is internally locked and filled lazily by the readers on selection.
@@ -609,13 +974,18 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// carries below its advertised start is what moves the axis every consumer folds with.
     private let segmentPlacedHandler: (@Sendable (Int) -> Void)?
     /// AE#418 round 7: what the server made of that request. Set alongside the placed handler.
-    private let segmentServedHandler: (@Sendable (Int, Bool) -> Void)?
+    /// AE#1211: with the held-start offset and the opening keyframe time (AE#1319) of the bytes it served,
+    /// nil when it served none.
+    private let segmentServedHandler: (@Sendable (Int, Bool, Double?, Double?) -> Void)?
     /// Sodalite#32 Phase 2: tap-fed stores can carry raw ASS event lines (the overlay renders the
     /// styling); the WebVTT rendition must serve plain text, so strip at build time.
     private let stripASSMarkupInVTT: Bool
 
     /// Synchronous teardown + relaunch at the given absolute segment index.
     private let restartHandler: ((Int) -> Void)?
+    /// A folded index AVPlayer reached by playing on into it (`foldReanchorContinuesRun`): the session
+    /// moves playback past the damage instead of rebuilding the index. nil falls back to the re-anchor.
+    private let continuousFoldHandler: ((Int) -> Void)?
     /// Called with a plan index the consumer wants and no pump will ever open (#358).
     private let unrecoverableGapHandler: ((Int) -> Void)?
     /// True while the engine's restart coalescer has an in-flight run (#93 residual): waiting
@@ -629,6 +999,45 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// on a front that is provably frozen. nil/false during a coalesced restart (no producer
     /// installed) keeps the normal wait+ride paths.
     private let producerFinished: (() -> Bool)?
+    /// Bytes this session pulled from the source, for the throughput fallback of the march-rate
+    /// estimate (`HLSVideoEngine.demuxerBytesFetched`).
+    private let sourceBytesFetched: (() -> Int64)?
+    /// Measured EWMA source delivery throughput (bytes/s) for bootstrapping march-rate decisions
+    /// before the first segment completions land (`Demuxer.measuredBytesPerSecond`).
+    private let sourceBytesPerSecond: (() -> Double)?
+    /// Source bytes the reader already holds ahead of its position. The bootstrap leaves them out of
+    /// the march estimate, because marching through them costs no network time.
+    private let sourceResidentBytesAhead: (() -> Int64)?
+    /// Indexed keyframe byte offsets keyed by segment `startPts`, used with `sourceBytesPerSecond`
+    /// to estimate march time when `MarchRateTracker` is still unmeasured.
+    private let keyframeBytePositions: [Int64: Int64]
+    /// A forward jump inside the wait window waits for the march only while the measured march gets
+    /// there sooner than a restart would. Off = the fixed-window rule alone.
+    private let decidesForwardWaitByMarchRate: Bool
+    /// The session's plan is keyframe-aligned (`HLSVideoEngine.planBoundariesClaimRandomAccess`).
+    let segmentsStartOnRandomAccess: Bool
+    /// How long a restart decision for a burst press waits for a newer target before it fires, so the
+    /// presses after the first restart once, at the last one. Longer than a remote's repeat gap.
+    /// Read per press, so a test can hold the earlier presses of a burst without a deadline and
+    /// settle only the last one. Guarded by stateLock.
+    private var _marchRateSettleSeconds: TimeInterval
+    /// A jump this soon after a jump to another index is a burst press, and only such a jump settles.
+    /// A lone jump restarts at once: settling every restart cost 0.4 to 0.9 s per +10 min seek.
+    private let marchRateBurstWindowSeconds: TimeInterval
+    /// The last jump request seen (index, uptime seconds). Guarded by stateLock.
+    private var _lastJump: (index: Int, time: Double)?
+    /// Segment completions of the active and previous producers. Guarded by stateLock.
+    private var _marchTracker = MarchRateTracker()
+    /// Completions recorded so far, so a waiting fetch can tell a new measurement arrived. Guarded by stateLock.
+    private var _marchStoreCount = 0
+    /// Decisions a forward wait made again on a new completion (AE#1128). Guarded by stateLock.
+    private var _marchRevisitDecisions = 0
+    /// Seconds from the last provider-fired restart to its target's first bytes. Guarded by stateLock.
+    private var _lastRestartCostSeconds: Double?
+    /// The declared target the current one replaced. Recorded where the target changes, because the
+    /// loopback server asks `mediaSegmentURL` first and that already declares it: read in
+    /// `serveSource`, the cache's target is the request itself. Guarded by stateLock.
+    private var _targetBeforeChange: Int = -1
 
     /// AE#169 round 2: single-slot record of the last forward-window fetch that burned its FULL
     /// backpressure wait. Same index + unmoved march front on the next fetch is proof the march is
@@ -638,18 +1047,37 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     private var _forwardMissFront: Int = .min
 
     /// Base index of the engine's current producer. Guards against stale-producer waits:
-    /// abs(index - lastRestartIndex) <= 2 = cold start, wait; larger = restart needed.
+    /// With an empty cache, an index from the anchor to 2 past it is a cold start and waits; anything
+    /// below the anchor or further past it needs a restart.
     /// Guarded by stateLock (concurrent workQueue can double-trigger on stale value).
     private var lastRestartIndex: Int {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _lastRestartIndex }
-        set { stateLock.lock(); _lastRestartIndex = newValue; stateLock.unlock() }
+        set {
+            stateLock.lock()
+            _lastRestartIndex = newValue
+            _committedRestartIndex = newValue
+            _anchorWriteSerial &+= 1
+            stateLock.unlock()
+        }
     }
     private var _lastRestartIndex: Int = 0
+    /// The anchor of the last restart that actually ran. A gap restart writes `_lastRestartIndex`
+    /// before it is queued; when it is dropped, the anchor goes back to this, never to another
+    /// queued restart's eager gap. Guarded by stateLock.
+    private var _committedRestartIndex: Int = 0
+    /// Bumped by every synchronous anchor write, so a gap restart that finishes late does not
+    /// commit over a restart fired after it was queued. Guarded by stateLock.
+    private var _anchorWriteSerial: UInt64 = 0
+    /// Names the newest gap restart. Only that one may roll the anchor back or take its mark away.
+    /// Guarded by stateLock.
+    private var _gapAimToken: UInt64 = 0
+    /// The gap a queued or running gap restart is aimed at, nil when none is. Guarded by stateLock.
+    private var _pendingGapRestart: Int?
 
     /// 8 absorbs AVPlayer's 5-7 segment speculative prefetch at 4 s segments (~32 s headroom)
     /// while keeping user-initiated 30+ s scrubs below the threshold. Tightened to 3 once;
     /// every AVPlayer prefetch above cache.max+3 cascaded into restarts and produced cache holes.
-    private static let forwardWaitWindow = 8
+    static let forwardWaitWindow = 8
 
     /// #50: re-asserting reposition wait. Sliced waits re-fire restart only when lastRestartIndex
     /// changed (orphan signature: #35 coalescer's single slot was overwritten by a newer scrub).
@@ -674,7 +1102,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
 
     private let stateLock = NSLock()
     /// Separate from stateLock so the manifest handler can block without holding the segment-list lock.
-    private let firstSegmentCondition = NSCondition()
+    private let firstSegmentCondition = FirstServeCondition()
     /// How many callers are parked in the three gates that share the condition above. Guarded by
     /// it, which is what makes it worth having: a reader from another thread only gets the lock
     /// while a waiter is inside `wait()`, so a non-zero read PROVES the waiter parked. Tests used
@@ -689,6 +1117,9 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// Set by cancelWaiters() on stop(). Without it, parked LL-HLS blocking-reload threads sleep
     /// their full timeout (18-30 s) and can write stale playlists into a recycled fd of the next session.
     private var waitersCancelled = false
+    /// Audit HLS-203: the halt's own release. Separate from `waitersCancelled` (permanent, stop()) so
+    /// a host-authorized retry can clear it and let blocking reloads hold again.
+    private var waitersHaltedForRetune = false
     /// Terminal latch (#167 follow-up): the live pump exited for host retune (SSAI cutter wedge,
     /// source replay, custom-reader death), so no further segment will ever be cut into this provider.
     /// The cadence policy cannot see this (it observes ingest arrivals, which keep flowing while the
@@ -697,6 +1128,33 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// RFC 8216 requires TARGETDURATION to stay constant for the lifetime of a media playlist.
     /// Guarded by stateLock and preserved across in-provider producer reopens.
     private var liveTargetDurationSeal = LiveTargetDurationSeal()
+    private var retiredLivePlaylists: [(targetDuration: Int, endIndex: Int)] = []
+    var onLivePlaylistRenewal: (@Sendable () -> Void)?
+
+    var livePlaylistGeneration: Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return retiredLivePlaylists.count
+    }
+
+    func livePlaylistEndIndex(generation: Int) -> Int? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return retiredLivePlaylists.indices.contains(generation) ? retiredLivePlaylists[generation].endIndex : nil
+    }
+
+    func liveTargetDurationSeconds(maxSegmentDuration: Double, generation: Int) -> Int {
+        let candidate = currentLiveTargetDuration(maxSegmentDuration: maxSegmentDuration)
+        stateLock.lock()
+        if retiredLivePlaylists.indices.contains(generation) {
+            let target = retiredLivePlaylists[generation].targetDuration
+            stateLock.unlock()
+            return target
+        }
+        let resolved = liveTargetDurationSeal.resolve(candidate: candidate.value)
+        stateLock.unlock()
+        if resolved.didSeal { EngineLog.emit("[HLSVideoEngine] \(candidate.account)", category: .session) }
+        return resolved.value
+    }
+
     /// AE#446: wall time of the newest finalized live segment, and the latch that says the source
     /// stopped delivering. See `liveDeliveryStalled`.
     private var _lastLiveSegmentFinalizedAt: Date?
@@ -743,6 +1201,31 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// AE#443: the window-clamp line is a statement about the session, so it is made once.
     private var _loggedLiveWindowClamp = false
     private static let liveRecentDurationSampleCount = 20
+    /// AE#936: where the cutter is reading inside the open live segment. Guarded by stateLock.
+    private var _liveReadHead = LiveReadHead()
+    /// The uptime clock the read head is stamped and read on. Only tests replace it, to drive the
+    /// connect-backlog hold step by step (`setReadHeadClockForTesting`). Guarded by stateLock.
+    private var _readHeadClock: @Sendable () -> TimeInterval = {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
+    /// Set by `armConnectBacklogHold` for an initial join the hold covers. Guarded by stateLock.
+    private var _holdsFirstServeForConnectBacklog = false
+    /// How many times the gate has found a connect backlog still landing. Under stateLock, not the
+    /// gate's own lock, so a test can count while the gate runs: a hold that spun instead of pacing
+    /// itself would keep that lock from everyone else. Guarded by stateLock.
+    private var _connectBacklogHoldChecks = 0
+    /// The first serve ended a connect-backlog hold (`serveConnectBacklogWindow`). Guarded by stateLock.
+    private var _firstServeEndedConnectBacklogHold = false
+    /// A host asked where the first live playlist leaves AVPlayer (`requestFirstLiveWindowPlacement`),
+    /// and the next item to attach takes the request (`armLiveItemAxisStatement`). Guarded by stateLock.
+    private var _firstLiveWindowPlacementRequested = false
+    /// The attached item's first live playlist still has to report its placement. Guarded by stateLock.
+    private var _firstLiveWindowPlacementArmed = false
+    /// Which attach that is: every attach takes a new number, so a response built for an earlier item
+    /// cannot answer a later one. Guarded by stateLock.
+    private var _firstLiveWindowAttach = 0
+    private var _firstLiveWindowPlacement: FirstLiveWindowPlacement?
+    private var _onFirstLiveWindowServed: (@Sendable (FirstLiveWindowPlacement) -> Void)?
     /// One-shot latch for `noteWindowSlideRelativeToConsumer`. Guarded by stateLock.
     private var _liveConsumerOutsideWindowLatched = false
 
@@ -764,6 +1247,15 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// with the cushion down to one entry there is no longer a second entry to mask it.
     /// Guarded by stateLock.
     private var _seqAdvertisableCount = 0
+    /// AE#958: the advertised media and its longest entry, so the startup gate can compare what the
+    /// first playlist carries with the TARGETDURATION AVPlayer waits before its first reload, and
+    /// the moment the first entry became advertisable, which starts the comfort budget.
+    /// Guarded by stateLock.
+    private var _seqAdvertisedSeconds: Double = 0
+    private var _seqLongestAdvertised: Double = 0
+    private var _seqFirstAdvertisedAt: Date?
+    /// `sequentialStartupComfortSeconds` for this provider; tests shorten it.
+    var sequentialStartupComfort: TimeInterval = VideoSegmentProvider.sequentialStartupComfortSeconds
 
     /// #370: never hold the first media playlist for more than ONE published duration. The live
     /// constant this gate reused (`LiveEdgePolicy.minStartupSegments = 2`) guards a SLIDING window
@@ -775,6 +1267,21 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// and the asset load timed out (-12884) with ~12 s of media already on disk.
     static let sequentialStartupSegments = 1
 
+    /// AE#958: one entry is enough to release, but not enough to play through. AVPlayer reloads an
+    /// EVENT playlist one TARGETDURATION after the first read, and a first playlist whose single
+    /// entry is shorter than that runs dry before the reload (device: `restarting 5.68s from end of
+    /// live playlist; target duration 6s`, then a 0.1 s `playbackStalled` at t+6.05). So the gate
+    /// holds for more media than one reload interval, but only this long past the first entry: a
+    /// fast archive cuts the second segment well inside it, a stalling one (#370) pays at most this.
+    static let sequentialStartupComfortSeconds: TimeInterval = 2.0
+
+    /// Whether the advertised media outlasts AVPlayer's first reload interval.
+    static func sequentialStartupCoversFirstReload(advertisedSeconds: Double, longestSegment: Double) -> Bool {
+        let target = LiveEdgePolicy.targetDurationSeconds(maxSegmentDuration: longestSegment,
+                                                          cutTargetSeconds: nil, cadenceFloorSeconds: nil)
+        return advertisedSeconds > Double(target)
+    }
+
     init(
         cache: SegmentCache,
         segments: [HLSVideoEngine.Segment],
@@ -785,19 +1292,41 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         frameRate: Double?,
         hdcpLevel: String?,
         sourceBitrate: Int64,
+        sourcePeakBitrate: Int64? = nil,
+        bridgedAudioPeakBitrate: Int64 = 0,
         audioLanguage: String? = nil,
+        audioChannelCount: Int? = nil,
+        audioIsAtmosStreamCopy: Bool = false,
+        jocObjectsProbe: EAC3JOCObjectsProbe? = nil,
+        audioMenuChoices: [AudioRenditionChoice] = [],
+        servedAudioTrackID: Int = -1,
+        videoLayout: String? = nil,
         isLive: Bool = false,
+        servesSegmentsProgressively: Bool = true,
         sequentialAppendPlaylist: Bool = false,
         liveWindowSizing: LiveWindowSizing = LiveWindowSizing(targetSegmentDurationSeconds: 4.0, dvrWindowSeconds: nil),
+        nativeLiveDVRPolicy: LiveDVRRetentionPolicy? = nil,
         allowsBoundedDegradedStart: Bool = false,
+        startupGraceSeconds: TimeInterval? = nil,
+        singleSegmentStartupMinimumSeconds: TimeInterval? = nil,
         boundedStartFloorsAtHoldback: Bool = false,
+        firstServeLatchCoversEngineCut: Bool = false,
         blockingReloadOverride: Bool? = nil,
         liveCadencePolicy: LiveCadencePolicy? = nil,
         restartHandler: ((Int) -> Void)? = nil,
+        continuousFoldHandler: ((Int) -> Void)? = nil,
         unrecoverableGapHandler: ((Int) -> Void)? = nil,
         restartActivity: (() -> Bool)? = nil,
         activeProducerBase: (() -> Int?)? = nil,
         producerFinished: (() -> Bool)? = nil,
+        sourceBytesFetched: (() -> Int64)? = nil,
+        sourceBytesPerSecond: (() -> Double)? = nil,
+        sourceResidentBytesAhead: (() -> Int64)? = nil,
+        keyframeBytePositions: [Int64: Int64] = [:],
+        decidesForwardWaitByMarchRate: Bool = true,
+        segmentsStartOnRandomAccess: Bool = false,
+        marchRateSettleSeconds: TimeInterval = 0.7,
+        marchRateBurstWindowSeconds: TimeInterval = 1.5,
         initialRestartIndex: Int = 0,
         repositionWaitSlice: TimeInterval = 8.0,
         sparseHoleWaitSlice: TimeInterval = 2.0,
@@ -812,15 +1341,25 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         nativeSubtitleWholeProgram: Bool = false,
         currentShiftSeconds: @escaping @Sendable () -> Double = { 0 },
         segmentPlacedHandler: (@Sendable (Int) -> Void)? = nil,
-        segmentServedHandler: (@Sendable (Int, Bool) -> Void)? = nil
+        segmentServedHandler: (@Sendable (Int, Bool, Double?, Double?) -> Void)? = nil,
+        outageCloseSuppressed: Bool = false
     ) {
         self.cache = cache
         self.segments = segments
         self.isLive = isLive
+        self.servesSegmentsProgressively = servesSegmentsProgressively
         self.sequentialAppendPlaylist = sequentialAppendPlaylist
-        self.liveWindowSizing = liveWindowSizing
+        self.baseLiveWindowSizing = liveWindowSizing
+        self.nativeLiveDVRPolicy = nativeLiveDVRPolicy
         self.allowsBoundedDegradedStart = allowsBoundedDegradedStart
+        self.singleSegmentStartupMinimumSeconds = singleSegmentStartupMinimumSeconds.flatMap {
+            $0.isFinite && $0 > 0 ? $0 : nil
+        }
+        self.startupGraceSeconds = startupGraceSeconds.flatMap {
+            $0.isFinite && $0 >= 0 ? min(120, $0) : nil
+        } ?? 0
         self.boundedStartFloorsAtHoldback = boundedStartFloorsAtHoldback
+        self.firstServeLatchCoversEngineCut = firstServeLatchCoversEngineCut
         self.blockingReloadOverride = blockingReloadOverride
         self.liveCadencePolicy = liveCadencePolicy
         self.codecsString = codecsString
@@ -830,13 +1369,31 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         self.frameRate = frameRate
         self.hdcpLevel = hdcpLevel
         self.sourceBitrate = sourceBitrate
+        self.sourcePeakBitrate = sourcePeakBitrate
+        self.bridgedAudioPeakBitrate = bridgedAudioPeakBitrate
         self.audioLanguage = audioLanguage
+        self.audioMenuChoices = audioMenuChoices
+        self.servedAudioTrackID = servedAudioTrackID
+        self.audioChannelCount = audioChannelCount
+        self.audioIsAtmosStreamCopy = audioIsAtmosStreamCopy
+        self.jocObjectsProbe = jocObjectsProbe
+        self.videoLayout = videoLayout
         self.restartHandler = restartHandler
+        self.continuousFoldHandler = continuousFoldHandler
         self.unrecoverableGapHandler = unrecoverableGapHandler
         self.restartActivity = restartActivity
         self.activeProducerBase = activeProducerBase
         self.producerFinished = producerFinished
+        self.sourceBytesFetched = sourceBytesFetched
+        self.sourceBytesPerSecond = sourceBytesPerSecond
+        self.sourceResidentBytesAhead = sourceResidentBytesAhead
+        self.keyframeBytePositions = keyframeBytePositions
+        self.decidesForwardWaitByMarchRate = decidesForwardWaitByMarchRate
+        self.segmentsStartOnRandomAccess = segmentsStartOnRandomAccess
+        self._marchRateSettleSeconds = marchRateSettleSeconds
+        self.marchRateBurstWindowSeconds = marchRateBurstWindowSeconds
         self._lastRestartIndex = initialRestartIndex
+        self._committedRestartIndex = initialRestartIndex
         self.repositionWaitSlice = repositionWaitSlice
         self.sparseHoleWaitSlice = sparseHoleWaitSlice
         self.repositionRideCapSeconds = repositionRideCapSeconds
@@ -851,11 +1408,41 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         self.currentShiftSeconds = currentShiftSeconds
         self.segmentPlacedHandler = segmentPlacedHandler
         self.segmentServedHandler = segmentServedHandler
+        self.outageCloseSuppressed = outageCloseSuppressed
+        if !isLive, decidesForwardWaitByMarchRate {
+            cache.setStoreObserver { [weak self] index, bytes, parked in
+                self?.recordMarchStore(index: index, bytes: bytes, parkedBefore: parked)
+            }
+        }
+    }
+
+    /// AE#684: where a live segment's sound begins and ends on the output axis, by segment index.
+    /// Diagnostic only: it lets an item start say what it started its audio from. Bounded, oldest out.
+    private var _liveSegmentSound: [Int: (first: Double, last: Double)] = [:]
+    static let liveSegmentSoundRetained = 1024
+
+    func noteLiveSegmentSound(index: Int, firstSeconds: Double, lastSeconds: Double) {
+        stateLock.lock()
+        _liveSegmentSound[index] = (firstSeconds, lastSeconds)
+        _liveSegmentSound.removeValue(forKey: index - Self.liveSegmentSoundRetained)
+        stateLock.unlock()
+    }
+
+    /// AE#684: the segment an output-axis position falls in, with its picture's start and its
+    /// sound's span. nil for a position no listed segment covers.
+    func liveSegmentHeads(atOutputSeconds seconds: Double)
+        -> (index: Int, secondsIntoSegment: Double, pictureStart: Double, sound: (first: Double, last: Double)?)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let idx = Self.thumbnailSegmentIndex(atSeconds: seconds, segments: segments) else { return nil }
+        return (idx, Swift.max(0, seconds - segments[idx].startSeconds), segments[idx].startSeconds,
+                _liveSegmentSound[idx])
     }
 
     /// Append a finalized live segment. Index must equal segments.count; out-of-order ignored.
     func appendLiveSegment(index: Int, startSeconds: Double, durationSeconds: Double,
                            discontinuous: Bool = false) {
+        let candidate = currentLiveTargetDuration(maxSegmentDuration: durationSeconds)
         stateLock.lock()
         guard index == segments.count else {
             stateLock.unlock()
@@ -876,6 +1463,16 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             durationSeconds: durationSeconds,
             discontinuous: discontinuous
         ))
+        // A longer GOP cannot change an existing playlist's TARGETDURATION. Retire that
+        // URL and expose the same cache through a new, independently sealed playlist.
+        var renewPlaylist = false
+        if let sealed = liveTargetDurationSeal.value,
+           !LiveTargetDurationSeal.accepts(durationSeconds, target: sealed) {
+            retiredLivePlaylists.append((targetDuration: sealed, endIndex: index))
+            liveTargetDurationSeal = LiveTargetDurationSeal()
+            _ = liveTargetDurationSeal.resolve(candidate: candidate.value)
+            renewPlaylist = true
+        }
         let finalizedAt = Date()
         if let last = _lastLiveSegmentFinalizedAt {
             _liveDeliveryCadence.note(intervalSeconds: finalizedAt.timeIntervalSince(last))
@@ -889,6 +1486,11 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         firstSegmentCondition.lock()
         firstSegmentCondition.broadcast()
         firstSegmentCondition.unlock()
+        applyNativeLiveDVRRetention()
+        if renewPlaylist {
+            EngineLog.emit("[HLSVideoEngine] live playlist renewed: generation=\(livePlaylistGeneration) target=\(candidate.value)s segment=\(index) duration=\(durationSeconds)s; retaining source and cache", category: .session)
+            onLivePlaylistRenewal?()
+        }
     }
 
     /// Append the real duration of a finalized sequential-VOD segment (index-contiguous from 0;
@@ -910,11 +1512,72 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         // playlist renderer omits those entries. Negative values are producer bugs, clamp them.
         let clamped = max(0, durationSeconds)
         _seqDurations.append(clamped)
-        if clamped > 0 { _seqAdvertisableCount += 1 }
+        if clamped > 0 {
+            _seqAdvertisableCount += 1
+            _seqAdvertisedSeconds += clamped
+            _seqLongestAdvertised = max(_seqLongestAdvertised, clamped)
+            if _seqFirstAdvertisedAt == nil { _seqFirstAdvertisedAt = Date() }
+        }
         stateLock.unlock()
         firstSegmentCondition.lock()
         firstSegmentCondition.broadcast()
         firstSegmentCondition.unlock()
+    }
+
+    /// AE#958: the resident spans of a sequential session on the item axis its append playlist builds,
+    /// from the muxed durations instead of the static plan the cutter drifts from. A zero-duration
+    /// entry has no URI and no cache entry, so it joins its neighbours rather than splitting the span,
+    /// and a segment whose duration is not final yet is not in the playlist, so it is not seekable.
+    /// nil off the sequential path.
+    func sequentialResidentItemRanges(residentIndexes: [ClosedRange<Int>]) -> [ClosedRange<Double>]? {
+        guard sequentialAppendPlaylist else { return nil }
+        stateLock.lock()
+        let durations = _seqDurations
+        stateLock.unlock()
+        return Self.itemRanges(durations: durations, residentIndexes: residentIndexes)
+    }
+
+    /// AE#958: the segment covering playlist time `t` on a sequential session, from the muxed
+    /// durations. nil off the sequential path and past the finalized end, where the caller's plan
+    /// is the only estimate there is.
+    func sequentialSegmentIndex(forPlaylistTime t: Double) -> Int? {
+        guard sequentialAppendPlaylist else { return nil }
+        stateLock.lock()
+        let durations = _seqDurations
+        stateLock.unlock()
+        return Self.sequentialSegmentIndex(forPlaylistTime: t, durations: durations)
+    }
+
+    /// Zero-duration entries are plan indices a long GOP skipped; they hold no time and are never
+    /// the answer.
+    static func sequentialSegmentIndex(forPlaylistTime t: Double, durations: [Double]) -> Int? {
+        var cursor = 0.0
+        for (index, duration) in durations.enumerated() where duration > 0 {
+            cursor += duration
+            if max(t, 0) < cursor { return index }
+        }
+        return nil
+    }
+
+    static func itemRanges(durations: [Double], residentIndexes: [ClosedRange<Int>]) -> [ClosedRange<Double>] {
+        let resident = residentIndexes.reduce(into: IndexSet()) { set, range in
+            set.insert(integersIn: range.lowerBound...range.upperBound)
+        }
+        var ranges: [ClosedRange<Double>] = []
+        var runStart: Double?
+        var cursor = 0.0
+        for (index, duration) in durations.enumerated() {
+            if duration <= 0 { continue }
+            if resident.contains(index) {
+                if runStart == nil { runStart = cursor }
+            } else if let start = runStart {
+                ranges.append(start...cursor)
+                runStart = nil
+            }
+            cursor += duration
+        }
+        if let start = runStart { ranges.append(start...cursor) }
+        return ranges
     }
 
     /// Producer reached true source EOF: the next playlist build renders as a completed VOD
@@ -931,7 +1594,8 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
 
     /// Hold the first media playlist until the startup segment exists (mirrors the live gate:
     /// an empty playlist is a broken asset to AVPlayer, which never re-polls it). A fast
-    /// archive origin cuts the first segments within a second.
+    /// archive origin cuts the first segments within a second. With one entry advertised, hold
+    /// on for media past the first reload interval, up to `sequentialStartupComfort`.
     func waitForSequentialStartupSegments(timeout: TimeInterval) -> Bool {
         let deadline = Date(timeIntervalSinceNow: timeout)
         firstSegmentCondition.lock()
@@ -940,12 +1604,20 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         defer { parkedWaiters -= 1 }
         while true {
             stateLock.lock()
-            let ready = _seqAdvertisableCount >= Self.sequentialStartupSegments || _seqEnded
+            let released = _seqAdvertisableCount >= Self.sequentialStartupSegments
+            let covered = Self.sequentialStartupCoversFirstReload(advertisedSeconds: _seqAdvertisedSeconds,
+                                                                  longestSegment: _seqLongestAdvertised)
+            let comfortEnd = _seqFirstAdvertisedAt?.addingTimeInterval(sequentialStartupComfort)
+            let ended = _seqEnded
             let aborted = _seqStartupAborted
             stateLock.unlock()
-            if ready { return true }
+            if ended || (released && covered) { return true }
             if aborted { return false }
-            if !firstSegmentCondition.wait(until: deadline) { return false }
+            if released, let comfortEnd, Date() >= comfortEnd { return true }
+            let wake = released ? min(deadline, comfortEnd ?? deadline) : deadline
+            if !firstSegmentCondition.wait(until: wake) {
+                if Date() >= deadline { return released }
+            }
         }
     }
 
@@ -961,6 +1633,36 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         firstSegmentCondition.unlock()
     }
 
+    /// What the cache says about the live window's size, read before `stateLock`: the cache has its own
+    /// lock, and nesting it inside this one would invert the ordering `evictBelow`'s async hop exists
+    /// to avoid (AE#443).
+    private func liveWindowCacheFacts() -> (observedBytes: Int?, residentFloor: Int?) {
+        let observedBytes = cache.meanEntryBytes
+        let residentFloor = nativeLiveDVRPolicy?.snapshot != nil
+            ? cache.highestResidentIndex.map { cache.contiguousBackwardFloor(from: $0) } : nil
+        return (observedBytes, residentFloor)
+    }
+
+    /// The live window a playlist build lists now: how many segments it keeps, and from which index.
+    /// Shared by the build and the connect-backlog hold, so the hold judges the window AVPlayer is
+    /// about to load. Call with `stateLock` held.
+    private func liveWindowLocked(_ facts: (observedBytes: Int?, residentFloor: Int?))
+        -> (segmentCount: Int, first: Int, observedMean: Double?) {
+        let observedMean = _liveRecentDurations.isEmpty
+            ? nil : _liveRecentDurations.reduce(0, +) / Double(_liveRecentDurations.count)
+        let window = liveWindowSizing.windowSegmentCount(observedSegmentDurationSeconds: observedMean,
+                                                         observedSegmentBytes: facts.observedBytes)
+        let first = max(_liveFirstVisible, Self.liveWindowFirstIndex(total: segments.count, window: window,
+                                                                     residentFloor: facts.residentFloor))
+        return (window, first, observedMean)
+    }
+
+    /// The first index a live window of `window` segments lists: the last `window` produced, and never
+    /// below the resident floor. Until that many exist, every produced segment stays listed.
+    static func liveWindowFirstIndex(total: Int, window: Int, residentFloor: Int?) -> Int {
+        max(0, total - window, residentFloor ?? 0)
+    }
+
     /// Called on each playlist build. For live: advances firstVisible to max(0, highWater - window),
     /// evicts cache below it, and increments _discontinuitySequence for each dropped discontinuous segment.
     /// VOD: returns full count so AVPlayer sees a complete asset (EVENT experiment that reported
@@ -969,16 +1671,17 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         // AE#443: read the cache's own measure of a segment BEFORE taking stateLock. The cache has its
         // own lock, and nesting it inside this one would invert the ordering `evictBelow`'s async hop
         // below exists to avoid.
-        let observedBytes = cache.meanEntryBytes
+        let facts = liveWindowCacheFacts()
+        let observedBytes = facts.observedBytes
+        let residentFloor = facts.residentFloor
         stateLock.lock()
         defer { stateLock.unlock() }
         refreshCounter += 1
         if isLive {
             let total = segments.count
-            let observedMean = _liveRecentDurations.isEmpty
-                ? nil : _liveRecentDurations.reduce(0, +) / Double(_liveRecentDurations.count)
-            let window = liveWindowSizing.windowSegmentCount(observedSegmentDurationSeconds: observedMean,
-                                                             observedSegmentBytes: observedBytes)
+            let sized = liveWindowLocked(facts)
+            let observedMean = sized.observedMean
+            let window = sized.segmentCount
             noteLiveWindowClampLocked(window: window, observedSegmentBytes: observedBytes,
                                       observedSegmentDurationSeconds: observedMean)
             // highWater is the last produced index (total - 1). Keep the
@@ -987,7 +1690,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             // segments exist, do not advance past 0 so AVPlayer's first
             // read sees all produced segments and can establish a live
             // edge without losing a not-yet-buffered position.
-            let newFirst = max(0, total - window)
+            let newFirst = Self.liveWindowFirstIndex(total: total, window: window, residentFloor: residentFloor)
             if newFirst > _liveFirstVisible {
                 // RFC 8216 §6.2.2: EXT-X-DISCONTINUITY-SEQUENCE must increment for each
                 // discontinuity-tagged segment that slides out; segments array is never pruned.
@@ -1149,13 +1852,13 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// Pure lookup for a scrub thumbnail: no side effects, no restarts; nil outside the
     /// resident window or on a cache miss. Works for live and VOD (VOD `segments` carry
     /// `startSeconds` from init); callers gate on session type one layer up.
-    func thumbnailSegment(atSeconds seconds: Double) -> (index: Int, startSeconds: Double, fileURL: URL)? {
+    func thumbnailSegment(atSeconds seconds: Double) -> (index: Int, startSeconds: Double, durationSeconds: Double, fileURL: URL)? {
         stateLock.lock()
         let segs = segments
         stateLock.unlock()
         guard let idx = Self.thumbnailSegmentIndex(atSeconds: seconds, segments: segs) else { return nil }
         guard let url = cache.peekURL(index: idx) else { return nil }
-        return (idx, segs[idx].startSeconds, url)
+        return (idx, segs[idx].startSeconds, segs[idx].durationSeconds, url)
     }
 
     /// AE#441: the oldest position a rewind can actually land on and still play forward, in output
@@ -1198,14 +1901,14 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     }
 
     /// Non-blocking init.mp4 peek; the 30s blocking initSegment() is only for the HTTP server path.
-    func peekInitSegment() -> Data? {
-        cache.fetchInit(timeout: 0)
+    func peekInitSegmentWithGeneration() -> (data: Data, generation: UInt64)? {
+        cache.peekInitWithGeneration()
     }
 
     // MARK: - HLSSegmentProvider
 
     func initSegment() -> Data? {
-        return cache.fetchInit(timeout: 30.0)
+        served(cache.fetchInit(timeout: 30.0))
     }
 
     func initVersionID(forSegment index: Int) -> Int {
@@ -1213,8 +1916,15 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     }
 
     func initSegment(versionID: Int) -> Data? {
-        if versionID == 0 { return cache.fetchInit(timeout: 30.0) }  // version 0 may not be ready yet at startup
-        return cache.initData(versionID: versionID)
+        if versionID == 0 { return served(cache.fetchInit(timeout: 30.0)) }  // version 0 may not be ready yet at startup
+        return served(cache.initData(versionID: versionID))
+    }
+
+    /// An init on its way to AVPlayer. Only the HTTP path goes through here; the scrub-preview reader
+    /// keeps the bytes as muxed, since it decodes video only.
+    private func served(_ data: Data?) -> Data? {
+        guard let data, let jocObjectsProbe else { return data }
+        return jocObjectsProbe.servedInit(data)
     }
 
     /// File URL for sendfile(2) fast path. Drives same side effects as mediaSegment(at:);
@@ -1222,7 +1932,26 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     func mediaSegmentURL(at index: Int) -> URL? {
         guard index >= 0, index < currentSegmentCount else { return nil }
         handleTargetChange(to: index)
-        return cache.peekURL(index: index)
+        guard let url = cache.peekURL(index: index) else {
+            // The server asks `mediaSegmentSource` next; its serve path must not declare the same
+            // request again (audit slice 11: double count, handleTargetChange twice).
+            stateLock.lock()
+            targetDeclaredByURLPath = index
+            stateLock.unlock()
+            return nil
+        }
+        return url
+    }
+
+    /// Set by `mediaSegmentURL` on a miss, taken by the serve path that follows it.
+    private var targetDeclaredByURLPath: Int?
+
+    private func takeTargetDeclaredByURLPath(_ index: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard targetDeclaredByURLPath == index else { return false }
+        targetDeclaredByURLPath = nil
+        return true
     }
 
     /// Total media-segment requests seen (both serve paths). The #65 consumer re-engage watchdog
@@ -1231,7 +1960,21 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     var mediaFetchCount: UInt64 {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _mediaFetchCount
+        return _mediaFetchCount &+ _progressiveChunkCount
+    }
+
+    /// Chunks of progressively delivered segments the server sent. AVPlayer receiving a segment
+    /// that is still being written over one long connection sends no new request, and the #65 wedge
+    /// watchdog counts requests, so it would read a healthy transfer as AVPlayer no longer fetching
+    /// (seen on the iOS Simulator over a slow link: a 6 s stall declared a wedge, and the recovery
+    /// seek reloaded the item). A chunk that leaves the server is AVPlayer reading; a player that
+    /// truly stops reading fills the socket and the count stops with it.
+    private var _progressiveChunkCount: UInt64 = 0
+
+    func didDeliverProgressiveChunk(index: Int) {
+        stateLock.lock()
+        _progressiveChunkCount &+= 1
+        stateLock.unlock()
     }
     private var _mediaFetchCount: UInt64 = 0
 
@@ -1273,8 +2016,13 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
 
     /// AE#418 round 7: the server's account of a media-segment response, forwarded to the session so
     /// a placement can tell a request still being answered from one that never will be.
+    ///
+    /// AE#1211: the held-start offset is read here because these are the bytes AVPlayer now holds; the cache
+    /// can re-adopt or evict the index before the placement is measured.
     func didServeMediaSegment(index: Int, delivered: Bool) {
-        segmentServedHandler?(index, delivered)
+        guard let segmentServedHandler else { return }
+        segmentServedHandler(index, delivered, delivered ? cache.heldStartOffset(index) : nil,
+                             delivered ? cache.openingSyncSeconds(index) : nil)
     }
 
     /// AE#418 round 2: whether this request puts a segment into AVPlayer's timeline anew.
@@ -1289,6 +2037,23 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// counted, and counting it twice would move the axis by an offset AVPlayer applied once.
     static func placesSegmentAnew(index: Int, previousTarget: Int) -> Bool {
         return index != previousTarget
+    }
+
+    /// Whether AVPlayer reached a folded index by playing on into it, rather than by seeking there.
+    ///
+    /// A fold in the middle of a run means the source lost the keyframe at that boundary, usually to
+    /// damaged bytes: the segment before it already carries everything up to the hole, and nothing
+    /// can be put in the folded index that joins both sides of it. Rebuilding it there, by re-aiming
+    /// below the boundary (AE#408) or by stitching the run across the hole on a shifted axis, handed
+    /// AVPlayer media it had already enqueued or an axis it did not follow, and the sound went first:
+    /// on an Apple TV 4K (2nd generation) with a Matroska file whose clusters read as zeros at about
+    /// 1188 s and 1316 s, the output fell to -38 dB, then silence, or drifted far out of sync while the
+    /// picture played on. A seek past the hole is a fresh run on the path every seek takes, with its
+    /// placement measured (AE#418): a short cut, then picture, sound and subtitles together.
+    ///
+    /// A seek onto a folded index already is that fresh run, so it keeps the re-anchor.
+    static func foldReanchorContinuesRun(index: Int, previousTarget: Int) -> Bool {
+        previousTarget >= 0 && index == previousTarget + 1
     }
 
     static func foldedTargetDecision(folds: Int, alreadyReanchoredHere: Bool) -> FoldedTargetDecision {
@@ -1310,6 +2075,11 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         stateLock.unlock()
         let previousTarget = cache.targetIndex
         cache.declareTarget(index)
+        if previousTarget != index {
+            stateLock.lock()
+            _targetBeforeChange = previousTarget
+            stateLock.unlock()
+        }
 
         // AE#418: AVPlayer places this segment at the position the PLAYLIST gives it, read through
         // the axis its timeline already carries (measured with `play --picture-probe`). So a segment
@@ -1342,6 +2112,17 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                 unrecoverableGapHandler?(index)
                 return
             case .reanchor:
+                if Self.foldReanchorContinuesRun(index: index, previousTarget: previousTarget),
+                   let skip = continuousFoldHandler {
+                    EngineLog.emit(
+                        "[VideoSegmentProvider] #358 seg\(index) was folded away by the cutter and AVPlayer "
+                        + "played on into it; moving playback past the damage instead of rebuilding it",
+                        category: .session
+                    )
+                    lastRestartIndex = index
+                    skip(index)
+                    return
+                }
                 guard let restart = restartHandler else { break }
                 EngineLog.emit(
                     "[VideoSegmentProvider] #358 seg\(index) was folded away by the cutter; "
@@ -1356,28 +2137,24 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         }
 
         if previousTarget >= 0, index < previousTarget - 2, let restart = restartHandler {
-            // Cache gate: backwardWindow=20 covers Continuous-Audio handover refetches (~7-10 segments
-            // backward); unconditional proactive restart re-armed the FLAC bridge and caused audible glitches.
+            // A resident target is served from disk; where the producer goes is decided by its band
+            // (`aimProducerPastResidentTarget`), not by an unconditional restart at the target.
             if cache.peekURL(index: index) != nil {
-                let frontier = cache.contiguousForwardFrontier(from: index)
-                let front = activeMarchFront
-                if Self.residentBackwardTargetKeepsProducer(
-                    index: index, residentFrontier: frontier, activeMarchFront: front,
-                    prefetchDepth: Self.forwardWaitWindow
-                ) {
+                // A sequential origin has no restart to offer (its pump can only read from byte 0)
+                // and keeps every segment it cut, so a resident target is served from the cache.
+                // The contiguity scan below would read the plan indices its cutter left as holes
+                // (no URI, never listed) as a gap and hand the refusal a source failure to publish,
+                // which is what an AirPlay hop back to the loopback item did at 22 s in.
+                if sequentialAppendPlaylist {
                     EngineLog.emit(
                         "[HLSVideoEngine] declareTarget backward jump \(previousTarget) -> \(index): "
-                        + "resident through seg\(frontier) (march front \(front)), no restart",
+                        + "resident on a sequential origin, served from the cache",
                         category: .session
                     )
                     return
                 }
-                EngineLog.emit(
-                    "[HLSVideoEngine] declareTarget backward jump \(previousTarget) -> \(index): resident "
-                    + "only through seg\(frontier), which is below the march front \(front), so the band "
-                    + "ends in a gap nothing is producing",
-                    category: .session
-                )
+                aimProducerPastResidentTarget(index, jump: "backward jump \(previousTarget) -> \(index)")
+                return
             }
             EngineLog.emit(
                 "[HLSVideoEngine] declareTarget backward jump \(previousTarget) → \(index), proactively restarting producer",
@@ -1387,6 +2164,159 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             restart(index)
             cache.resetHighWaterForRestart()
         }
+
+        if previousTarget >= 0, index > previousTarget + 2, cache.peekURL(index: index) != nil {
+            aimProducerPastResidentTarget(index, jump: "forward jump \(previousTarget) -> \(index)")
+        }
+    }
+
+    /// A jump, either way, onto a resident segment. The band it lands in ends in a gap, and the
+    /// active producer is somewhere else: where the consumer used to be.
+    ///
+    /// - Forward, the producer sits below the new target, so no backpressure stops it, and it went on
+    ///   fetching the region the viewer had left. The gap was asked for only when AVPlayer reached
+    ///   it, a few seconds before the band ran out, so playback froze well after a seek that had
+    ///   landed at once.
+    /// - Backward, the producer used to restart at the target and cut the band a second time, at link
+    ///   speed, while the band was the only thing playing (AE#408 took that over leaving the pump
+    ///   where it was). A deep band kept the old producer instead, which is the forward shape.
+    ///
+    /// Measured with `aetherctl play` on a 300 s 1080p file at 15 Mbps with 10 s GOPs, through
+    /// `Scripts/slowrange.py` at 22 Mbps and 100 ms. Start at 120 s, seek to 30 s, then forward to
+    /// 120 s, resident through 170 s: the seek landed in 0.2 s, then playback froze 30 s at 169.9 s.
+    /// Start at 120 s, seek to 250 s, then back to 120 s, resident through 190 s: the band was fetched
+    /// again (126 MB) and the buffered edge stood at 190 s for 55 s while the lead fell to 11 s.
+    ///
+    /// The producer restarts at the first missing segment after the band, so nothing on disk is
+    /// fetched again and the band plays while the gap fills. The restart runs off the serve thread,
+    /// because it stops the old pump and seeks the source, and the resident target is served
+    /// meanwhile. It continues the consumer's run rather than moving the picture, so it is not
+    /// published as a seek.
+    ///
+    /// The producer stays where it is when its own march reaches the gap. That is a short skip inside
+    /// its output, and the Continuous-Audio handover refetch (~7-10 segments back into what the active
+    /// pump is still writing), where a restart re-arms the FLAC bridge and glitches the audio.
+    private func aimProducerPastResidentTarget(_ index: Int, jump: String) {
+        guard !isLive, !sequentialAppendPlaylist, restartHandler != nil else { return }
+        let frontier = cache.contiguousForwardFrontier(from: index)
+        let gap = frontier + 1
+        let anchor = lastRestartIndex
+        let finished = producerFinished?() ?? false
+        // While a restart runs the engine has no producer installed, and the one it is starting
+        // sits at the anchor. Reading that window as "no producer" queued a second restart at the
+        // same gap, which tore down the first one's fresh producer.
+        let base = activeProducerBase?() ?? (restartActivity?() == true ? anchor : nil)
+        let marchReaches = base.map {
+            Self.producerMarchCovers(index: gap, base: $0, front: activeMarchFront)
+        } ?? false
+        // A gap restart already aimed here, queued, running or done, needs no second one.
+        let reachesGap = !finished && (gap == anchor || marchReaches)
+        guard Self.residentTargetNeedsProducerAtGap(
+            gap: gap, segmentCount: currentSegmentCount, producerReachesGap: reachesGap,
+            gapFolded: cache.foldCount(gap) > 0
+        ) else {
+            EngineLog.emit(
+                "[HLSVideoEngine] declareTarget \(jump): resident through seg\(frontier) "
+                + "(march front \(activeMarchFront)), no restart",
+                category: .session
+            )
+            return
+        }
+        EngineLog.emit(
+            "[HLSVideoEngine] declareTarget \(jump): resident through seg\(frontier), and the active "
+            + "producer (march front \(activeMarchFront)) will not reach seg\(gap); restarting it at the gap",
+            category: .session
+        )
+        // Set before the restart runs, so a request for the gap meanwhile rides it instead of
+        // firing its own. If the restart is dropped, the anchor goes back to the last restart that ran.
+        stateLock.lock()
+        _gapAimToken &+= 1
+        let token = _gapAimToken
+        let serial = _anchorWriteSerial
+        _lastRestartIndex = gap
+        _pendingGapRestart = gap
+        stateLock.unlock()
+        requestRunLock.lock()
+        if readAheadRestarts.count > 32 { readAheadRestarts.removeAll() }
+        readAheadRestarts.insert(gap)
+        requestRunLock.unlock()
+        residentGapRestartQueue.async { [weak self] in
+            guard let self, let restart = self.restartHandler else { return }
+            // A restart queued behind a slow one can find the consumer already at the gap: the band
+            // was served from disk meanwhile. That is what it is for, so it still runs. It is dropped
+            // only when a newer restart took the anchor, or the consumer jumped off this band.
+            self.stateLock.lock()
+            let newest = self._gapAimToken == token
+            let anchorNow = self._lastRestartIndex
+            self.stateLock.unlock()
+            let consumerNow = self.cache.targetIndex
+            let stillAimed = newest && Self.queuedGapRestartStillAimed(
+                gap: gap, jumpTarget: index, anchor: anchorNow, consumerTarget: consumerNow,
+                consumerTargetResident: consumerNow >= 0 && self.cache.peekURL(index: consumerNow) != nil)
+            guard stillAimed else {
+                self.stateLock.lock()
+                let ownsAnchor = self._gapAimToken == token && self._lastRestartIndex == gap
+                // A newer restart aimed at the same gap owns the mark now.
+                let markIsNewer = !ownsAnchor && self._lastRestartIndex == gap
+                if ownsAnchor {
+                    self._lastRestartIndex = self._committedRestartIndex
+                    self._pendingGapRestart = nil
+                }
+                self.stateLock.unlock()
+                if !markIsNewer {
+                    self.requestRunLock.lock()
+                    self.readAheadRestarts.remove(gap)
+                    self.requestRunLock.unlock()
+                }
+                // A jump decided while this restart was queued read its gap as the producer's march
+                // and kept it. Now that the march is back where it really is, decide that jump again.
+                let consumerTarget = self.cache.targetIndex
+                if ownsAnchor, consumerTarget >= 0, self.cache.peekURL(index: consumerTarget) != nil {
+                    self.aimProducerPastResidentTarget(
+                        consumerTarget, jump: "re-aim at seg\(consumerTarget) after a dropped gap restart")
+                }
+                return
+            }
+            restart(gap)
+            self.cache.resetHighWaterForRestart()
+            self.stateLock.lock()
+            if self._anchorWriteSerial == serial { self._committedRestartIndex = gap }
+            if self._gapAimToken == token { self._pendingGapRestart = nil }
+            self.stateLock.unlock()
+        }
+    }
+
+    /// Whether a queued gap restart still runs: no newer restart has taken the anchor, and the
+    /// consumer is still on the band or reading on into its gap (the read-on bound of
+    /// `requestContinuesRun`).
+    ///
+    /// Further past the gap, up to the forward-wait window, it also runs while the consumer's target
+    /// is not on disk: the serve path reads the queued gap as the march's anchor and waits on it for
+    /// that window, so dropping it left those requests waiting on a producer nobody started. A
+    /// resident target there is another band, and the drop re-aims at that band's own gap.
+    static func queuedGapRestartStillAimed(
+        gap: Int, jumpTarget: Int, anchor: Int, consumerTarget: Int, consumerTargetResident: Bool = true
+    ) -> Bool {
+        guard anchor == gap, consumerTarget >= jumpTarget else { return false }
+        if consumerTarget <= gap + 2 { return true }
+        return !consumerTargetResident && consumerTarget <= gap + forwardWaitWindow
+    }
+
+    /// Returns once every gap restart queued so far has run or been dropped.
+    func drainResidentGapRestartsForTesting() {
+        residentGapRestartQueue.sync {}
+    }
+
+    /// Whether a jump onto a resident run has to move the producer to the run's first gap: there is
+    /// one before the end of the title, and the active producer's march will not reach it.
+    ///
+    /// A gap a pump folded away (#358) is left alone. Rebuilding a folded index is what
+    /// `foldReanchorContinuesRun` avoids, and a restart there would also mark it as re-anchored, so
+    /// the consumer playing on into it would wait instead of being moved past the damage.
+    static func residentTargetNeedsProducerAtGap(
+        gap: Int, segmentCount: Int, producerReachesGap: Bool, gapFolded: Bool = false
+    ) -> Bool {
+        gap < segmentCount && !producerReachesGap && !gapFolded
     }
 
     func mediaSegment(at index: Int) -> Data? {
@@ -1398,42 +2328,121 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// AVPlayer -12889s at ~3.5 s of silence and three strikes kill the item). Live keeps its own
     /// contracts (below-window fast 404, LL-HLS blocking reload) and never signals.
     func mediaSegment(at index: Int, onSlow: (@Sendable () -> Void)?) -> Data? {
-        guard let onSlow, !isLive else { return serveSegment(at: index) }
-        let signal = SlowServeSignal(thresholdSeconds: slowServeThresholdSeconds, onSlow: onSlow)
-        defer { signal.complete() }
-        return serveSegment(at: index)
+        Self.drain(mediaSegmentSource(at: index, onSlow: onSlow))
     }
 
-    private func serveSegment(at index: Int) -> Data? {
-        guard index >= 0, index < currentSegmentCount else { return nil }
+    /// The loopback server's entry: a segment being written comes back as a reader over its staging
+    /// file when progressive delivery is on (`SegmentCache.fetchSource`).
+    func mediaSegmentSource(at index: Int, onSlow: (@Sendable () -> Void)?) -> SegmentSource? {
+        noteRequest(index)
+        guard let onSlow, !isLive else { return serveSource(at: index) }
+        let signal = SlowServeSignal(thresholdSeconds: slowServeThresholdSeconds, onSlow: onSlow)
+        defer { signal.complete() }
+        return serveSource(at: index)
+    }
 
-        // Segment below the live window is evicted; returning nil = fast 404 so AVPlayer resyncs.
-        // Without this, the 30 s cache.fetch parks the connection for a segment that will never reappear.
-        if isLive {
-            stateLock.lock()
-            let firstVisible = _liveFirstVisible
-            stateLock.unlock()
-            if index < firstVisible {
-                EngineLog.emit(
-                    "[HLSVideoEngine] seg\(index): below live window (firstVisible=\(firstVisible)), fast 404",
-                    category: .session
-                )
-                return nil
-            }
+    // MARK: - Read-ahead restarts (AE#1217)
+
+    /// The player reading on past the cache asks for the segment after the one it just asked for, and
+    /// when that one is not resident the producer restarts there. That is no scrub: the picture is not
+    /// going there. Published as one, it ran an 8 s landing watch that ended `.stalled`, with
+    /// `isSeeking` up the whole time (device run, both restarts after a seek back). A scrub asks for a
+    /// segment away from the last request. Two ahead still continues the run, since AVPlayer can have
+    /// two requests out.
+    static func requestContinuesRun(index: Int, previous: Int) -> Bool {
+        index > previous && index - previous <= 2
+    }
+
+    private let requestRunLock = NSLock()
+    private var lastRequestIndex: Int?
+    private var continuingRequests = Set<Int>()
+    private var readAheadRestarts = Set<Int>()
+    /// Runs the restart at the gap after a resident jump target, off the thread serving the target.
+    private let residentGapRestartQueue = DispatchQueue(
+        label: "AetherEngine.VideoSegmentProvider.residentGapRestart", qos: .userInitiated)
+
+    private func noteRequest(_ index: Int) {
+        requestRunLock.lock()
+        defer { requestRunLock.unlock() }
+        if let last = lastRequestIndex, Self.requestContinuesRun(index: index, previous: last) {
+            // Bounded: only the requests still waiting on a restart decision matter.
+            if continuingRequests.count > 32 { continuingRequests.removeAll() }
+            continuingRequests.insert(index)
+        } else {
+            continuingRequests.remove(index)
+        }
+        lastRequestIndex = index
+    }
+
+    /// Recorded right before a restart fires, read by the session when it publishes the restart.
+    private func noteRestartReason(_ index: Int) {
+        requestRunLock.lock()
+        if continuingRequests.contains(index) {
+            if readAheadRestarts.count > 32 { readAheadRestarts.removeAll() }
+            readAheadRestarts.insert(index)
+        }
+        requestRunLock.unlock()
+    }
+
+    /// Whether the restart at `index` came from a request that continued the player's run. Answers once.
+    func takeReadAheadRestart(_ index: Int) -> Bool {
+        requestRunLock.lock()
+        defer { requestRunLock.unlock() }
+        return readAheadRestarts.remove(index) != nil
+    }
+
+    /// For a caller that needs the whole segment: a progressive source is read to its seal.
+    static func drain(_ source: SegmentSource?) -> Data? {
+        switch source {
+        case .data(let data): return data
+        case .progressive(let reader): return reader.readToEnd()
+        case nil: return nil
+        }
+    }
+
+    private var fetchesProgressively: Bool { !isLive && servesSegmentsProgressively }
+
+    /// Live only: the index can never be served again. Below the first visible entry, or not
+    /// resident although a later segment is already stored (live stores in order, so a newer
+    /// stored index proves this one was produced and then dropped). Only an index above the
+    /// stored front can still arrive.
+    func liveSegmentIsGone(_ index: Int) -> Bool {
+        guard isLive else { return false }
+        stateLock.lock()
+        let firstVisible = _liveFirstVisible
+        stateLock.unlock()
+        if index < firstVisible { return true }
+        return index < cache.highestStoredIndex && cache.peekURL(index: index) == nil
+    }
+
+    private func serveSource(at index: Int) -> SegmentSource? {
+        guard index >= 0, index < currentSegmentCount else { return nil }
+        let alreadyDeclared = takeTargetDeclaredByURLPath(index)
+
+        // A live segment that is gone (below the window, or evicted while its playlist entry is still
+        // listed) will never be produced again; answering nil at once makes the server 404 it so
+        // AVPlayer resyncs, instead of the 30 s cache.fetch park and a retriable 503 (audit HLS-204).
+        if liveSegmentIsGone(index) {
+            EngineLog.emit(
+                "[HLSVideoEngine] seg\(index): gone from the live window, fast 404",
+                category: .session
+            )
+            return nil
         }
 
         let totalStart = DispatchTime.now()
 
-        handleTargetChange(to: index)
+        if !alreadyDeclared { handleTargetChange(to: index) }
 
         // Fast path: serve from cache.
         if let hit = cache.peek(index: index) {
-            return logServed(index: index, bytes: hit, totalStart: totalStart, restarted: false)
+            return logServed(index: index, source: .data(hit), totalStart: totalStart, restarted: false)
         }
 
         // staleBelowProducer: indexRange() can still report stale lower bounds from a previous producer
-        // (cold-start probe wrote seg-0/1 before resume restart at baseIndex=N); tolerance of 2 matches
-        // the empty-cache cold-start heuristic.
+        // (cold-start probe wrote seg-0/1 before resume restart at baseIndex=N), so an index up to 2 below
+        // the anchor is not treated as stale here. The empty-cache branch has no such bounds and restarts
+        // any index below the anchor.
         //
         // producerPassedAndPruned: highWater alone is not enough -- during normal forward-march the producer
         // races ahead while segments are still resident (repro: cache=0..24 highWater=24, request seg15 ->
@@ -1458,20 +2467,54 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         // AE#169 round 2: true when the fetch takes the VOD forward-window backpressure wait, so a
         // full-timeout miss records (index, front) for the frozen-march escalation above.
         var tookForwardWait = false
+        // A second escalation beside #169's `marchProvenDead`, with the same veto bypass below: the
+        // march is alive but slower than a restart (`marchRateDecision`).
+        let waitWindow = Self.forwardWaitWindow
+        var marchTooSlow = false
         if staleBelowProducer || producerPassedAndPruned {
             needsRestart = true
         } else if let r = range {
             if index < r.0 {
                 needsRestart = true
-            } else if index > r.1 + Self.forwardWaitWindow {
+            } else if index > r.1 + waitWindow {
                 needsRestart = true
+                // r.1 is the highest SEALED segment, which right after a restart still belongs to
+                // the producer before; the veto below reads the ACTIVE producer's base instead. A
+                // request inside the active march's window therefore got neither the restart (vetoed)
+                // nor a march-rate decision, and rode the march (Apple TV, 70 Mbps link: 20.5 s in a remote burst).
+                let front = activeMarchFront
+                if !isLive, decidesForwardWaitByMarchRate {
+                    let storesAtDecision = marchStoreCount
+                    let decision = index <= front + waitWindow
+                        ? marchRateDecision(index: index, front: front, branch: "b")
+                        : settleRestartPastWindow(index: index, branch: "b")
+                    if let served = decision.served {
+                        return logServed(index: index, source: served, totalStart: totalStart, restarted: false)
+                    }
+                    marchTooSlow = decision.restart
+                    // The restart loop below would ride the march with the restart vetoed, so a
+                    // measurement arriving meanwhile is read here first, for one reposition slice.
+                    // After that the loop and its orphan backstop take over as before.
+                    if decision.revisit {
+                        switch waitRevisitingMarchRate(index: index, storesAtDecision: storesAtDecision,
+                                                       budget: repositionWaitSlice, branch: "b-revisit") {
+                        case .served(let source):
+                            return logServed(index: index, source: source, totalStart: totalStart, restarted: false)
+                        case .restart:
+                            marchTooSlow = true
+                        case .timedOut, .closed:
+                            break
+                        }
+                    }
+                }
             } else if index >= r.0 && index <= r.1 {
                 // min...max is not proof of residency: retained scrub bands leave interior holes.
                 // Only wait when the active producer can actually march into this index.
                 if activeProducerCovers(index),
-                   let waited = cache.fetch(index: index, timeout: sparseHoleWaitSlice) {
+                   let waited = cache.fetchSource(index: index, timeout: sparseHoleWaitSlice,
+                                                  progressive: fetchesProgressively) {
                     return logServed(
-                        index: index, bytes: waited, totalStart: totalStart, restarted: false)
+                        index: index, source: waited, totalStart: totalStart, restarted: false)
                 }
                 needsRestart = true
             } else {
@@ -1511,13 +2554,41 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                         )
                     }
                 }
-                needsRestart = index > front + Self.forwardWaitWindow || marchProvenDead
+                if !isLive, decidesForwardWaitByMarchRate, !marchProvenDead {
+                    let storesAtDecision = marchStoreCount
+                    let decision = index <= front + waitWindow
+                        ? marchRateDecision(index: index, front: front, branch: "c")
+                        : settleRestartPastWindow(index: index, branch: "c")
+                    if let served = decision.served {
+                        return logServed(index: index, source: served, totalStart: totalStart, restarted: false)
+                    }
+                    marchTooSlow = decision.restart
+                    if decision.revisit {
+                        switch waitRevisitingMarchRate(index: index, storesAtDecision: storesAtDecision,
+                                                       budget: forwardBackpressureWaitSeconds, branch: "c-revisit") {
+                        case .served(let source):
+                            clearForwardWaitMiss()
+                            return logServed(index: index, source: source, totalStart: totalStart, restarted: false)
+                        case .restart:
+                            marchTooSlow = true
+                        case .timedOut:
+                            recordForwardWaitMiss(index: index, front: activeMarchFront)
+                            return logServed(index: index, source: nil, totalStart: totalStart, restarted: false)
+                        case .closed:
+                            // Teardown, not a wait that saw no progress: no #169 miss.
+                            return logServed(index: index, source: nil, totalStart: totalStart, restarted: false)
+                        }
+                    }
+                }
+                needsRestart = index > front + waitWindow || marchProvenDead || marchTooSlow
             }
         } else {
             // Empty cache: cold start (producer at lastRestartIndex, hasn't written yet) vs. big scrub
             // (producer far from index, won't backfill). index > 2 heuristic missed the repro where
             // producer was at idx 1314 and AVPlayer requested seg-0 after a back-scrub (30 s timeout).
-            needsRestart = abs(index - lastRestartIndex) > 2
+            // Only AHEAD of the anchor is a cold start. A producer never writes below where it was
+            // anchored, so seg6 under a producer at seg8 waited the whole 30 s before its restart.
+            needsRestart = index < lastRestartIndex || index - lastRestartIndex > 2
         }
 
         if needsRestart, let restart = restartHandler {
@@ -1530,6 +2601,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             let rideDeadline = DispatchTime.now() + repositionRideCapSeconds
             var attempt = 0
             var firedThisCall = false
+            var firedAt: DispatchTime?
             while attempt < Self.repositionMaxWaits {
                 if restartActivity?() == true {
                     if DispatchTime.now() > rideDeadline {
@@ -1542,13 +2614,13 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                     // back-to-back restarts at the same index, one dropped frame each). The #50
                     // same-index orphan (producer settled elsewhere) is covered by one backstop
                     // re-fire on the final attempt. An index the ACTIVE producer demonstrably
-                    // covers (base <= index <= base + forward window) never fires OR backstops:
+                    // covers (base <= index <= march front + forward window) never fires OR backstops:
                     // the march will deliver it, and the backstop killed a 75%-complete capture
                     // on device while a forward-march neighbor got its healthy producer restarted.
                     // AE#169 round 2: a march proven dead (finished pump / frozen front across a
                     // full wait) must not veto the fire; the still-installed dead producer's base
                     // covering the index is exactly the wedge being escaped.
-                    let producerCovers = !marchProvenDead && activeProducerCovers(index)
+                    let producerCovers = !marchProvenDead && !marchTooSlow && activeProducerCovers(index)
                     // A request superseded by a NEWER declared target is an orphan of a skip
                     // storm: AVPlayer's newest request is what it actually wants (the same
                     // newest-wins semantics the coalescer applies to immediate restarts).
@@ -1568,6 +2640,8 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                         )
                         lastRestartIndex = index
                         clearForwardWaitMiss()
+                        firedAt = DispatchTime.now()
+                        noteRestartReason(index)
                         restart(index)
                         // Reset highWater AFTER restart() returns (synchronous: old producer has exited).
                         // Pre-restart reset would be clobbered by the old producer's final write re-bumping
@@ -1577,19 +2651,27 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                     }
                     attempt += 1
                 }
-                if let bytes = cache.fetch(index: index, timeout: repositionWaitSlice) {
-                    return logServed(index: index, bytes: bytes, totalStart: totalStart, restarted: true)
+                if let source = cache.fetchSource(index: index, timeout: repositionWaitSlice,
+                                                  progressive: fetchesProgressively) {
+                    if let firedAt {
+                        let cost = Double(DispatchTime.now().uptimeNanoseconds - firedAt.uptimeNanoseconds) / 1e9
+                        stateLock.lock()
+                        _lastRestartCostSeconds = cost
+                        stateLock.unlock()
+                    }
+                    return logServed(index: index, source: source, totalStart: totalStart, restarted: true)
                 }
                 // Audit SEG-3: a closed cache answers fetch at once, so riding a restart that
                 // outlives stop() would spin this thread until the ride cap.
                 if cache.isClosed { break }
             }
-            return logServed(index: index, bytes: nil, totalStart: totalStart, restarted: true)
+            return logServed(index: index, source: nil, totalStart: totalStart, restarted: true)
         }
 
-        let bytes = cache.fetch(index: index, timeout: forwardBackpressureWaitSeconds)
+        let source = cache.fetchSource(index: index, timeout: forwardBackpressureWaitSeconds,
+                                       progressive: fetchesProgressively)
         if tookForwardWait, !needsRestart {
-            if bytes == nil {
+            if source == nil {
                 // Record the front as of the END of the burned wait: progress DURING the wait
                 // resets the comparison base, so only a truly frozen march escalates next time.
                 recordForwardWaitMiss(index: index, front: activeMarchFront)
@@ -1597,7 +2679,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                 clearForwardWaitMiss()
             }
         }
-        return logServed(index: index, bytes: bytes, totalStart: totalStart, restarted: needsRestart)
+        return logServed(index: index, source: source, totalStart: totalStart, restarted: needsRestart)
     }
 
     /// AE#169 round 2 pure decision: whether the forward-window backpressure wait may still trust
@@ -1625,11 +2707,262 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         stateLock.unlock()
     }
 
-    private func logServed(index: Int, bytes: Data?, totalStart: DispatchTime, restarted: Bool) -> Data? {
+    // MARK: - Forward wait by march rate
+
+    /// Restart budget before a restart cost has been measured in this session.
+    static let marchRateDefaultBudgetSeconds = 3.0
+
+    func setMarchRateSettleSecondsForTesting(_ seconds: TimeInterval) {
+        stateLock.lock(); _marchRateSettleSeconds = seconds; stateLock.unlock()
+    }
+
+    /// `time` is uptime seconds; tests pass their own to shape a march without sleeping.
+    func recordMarchStore(index: Int, bytes: Int, parkedBefore: Bool = false, time: Double? = nil) {
+        let now = time ?? Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+        let source = sourceBytesFetched?()
+        stateLock.lock()
+        _marchTracker.record(index: index, time: now, bytes: bytes, sourceBytes: source, parkedBefore: parkedBefore)
+        _marchStoreCount += 1
+        stateLock.unlock()
+    }
+
+    private var marchStoreCount: Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _marchStoreCount
+    }
+
+    var marchRevisitDecisionsForTesting: Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _marchRevisitDecisions
+    }
+
+    /// Pure decision: seconds until the march starts writing `index` (it is writing `writingIndex`
+    /// now, `secondsSinceLastStore` into it) against what a restart costs. Waiting wins only when the
+    /// march gets there first; a restart lands on any distance for about the same price.
+    static func marchRateRestarts(distance: Int, rate: Double, secondsSinceLastStore: Double,
+                                  budgetSeconds: Double) -> (restart: Bool, eta: Double) {
+        guard rate > 0 else { return (false, 0) }
+        let eta = Swift.max(0, Double(Swift.max(0, distance)) / rate - secondsSinceLastStore)
+        return (eta > budgetSeconds, eta)
+    }
+
+    /// The march-rate decision; a restart for a burst press is first held for `_marchRateSettleSeconds`. The
+    /// segment arriving meanwhile is served; a newer target arriving meanwhile cancels the restart, so
+    /// a burst of presses fires once, for the press that stayed the newest.
+    /// `revisit`: the wait was decided on no measurement, or on a march that was fast enough at the time,
+    /// so a later completion may still turn it into a restart (`waitRevisitingMarchRate`).
+    /// A revisit (`isRevisit`) is not a press: it neither settles as part of a burst nor stamps
+    /// `_lastJump`, and it logs only a verdict that ends the wait.
+    private func marchRateDecision(index: Int, front: Int, branch: String, isRevisit: Bool = false)
+        -> (restart: Bool, served: SegmentSource?, revisit: Bool) {
+        switch marchVerdict(index: index, front: front, branch: branch, logsWait: !isRevisit) {
+        case .stock: return (false, nil, false)
+        case .unmeasured, .wait: return (false, nil, true)
+        case .restart:
+            if isRevisit { return (true, nil, false) }
+            let settled = settleRestart(index: index, branch: branch)
+            return (settled.restart, settled.served, false)
+        }
+    }
+
+    private enum RevisitedWait {
+        case served(SegmentSource)
+        case restart
+        case timedOut
+        case closed
+    }
+
+    /// How often a forward wait looks for a new march completion to decide again on.
+    static let marchRevisitSliceSeconds = 0.25
+
+    /// AE#1128: the forward wait, decided again at every march completion that lands while it lasts. A
+    /// seek in the first seconds of playback comes before the march has two completions, so it waited
+    /// on no measurement, and the one that arrived a moment later (0.35 segments per second against a
+    /// target 6 ahead) was never read: the fetch held until AVPlayer timed it out and asked again,
+    /// which was 5 s of a 14.5 s landing in the report. In the repro the seek landed in 18.7 s instead of 26 s.
+    private func waitRevisitingMarchRate(index: Int, storesAtDecision: Int, budget: TimeInterval,
+                                         branch: String) -> RevisitedWait {
+        let deadline = DispatchTime.now() + budget
+        var seen = storesAtDecision
+        var revisits = true
+        while true {
+            let now = DispatchTime.now()
+            guard now < deadline else { return .timedOut }
+            let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1e9
+            let slice = revisits ? Swift.min(Self.marchRevisitSliceSeconds, remaining) : remaining
+            if let source = cache.fetchSource(index: index, timeout: slice, progressive: fetchesProgressively) {
+                return .served(source)
+            }
+            if cache.isClosed { return .closed }
+            let stores = marchStoreCount
+            guard revisits, stores != seen else { continue }
+            seen = stores
+            stateLock.lock(); _marchRevisitDecisions += 1; stateLock.unlock()
+            let decision = marchRateDecision(index: index, front: activeMarchFront, branch: branch, isRevisit: true)
+            if let served = decision.served { return .served(served) }
+            if decision.restart { return .restart }
+            revisits = decision.revisit
+        }
+    }
+
+    /// A jump past the window restarts as soon as it is asked for, so a burst whose presses land
+    /// beyond it restarted at every press. A burst press settles here too.
+    /// `restart` is only the veto bypass, which such a fetch does not need, so it stays false.
+    private func settleRestartPastWindow(index: Int, branch: String)
+        -> (restart: Bool, served: SegmentSource?, revisit: Bool) {
+        guard cache.targetIndex == index, isForwardJump(index) else { return (false, nil, false) }
+        EngineLog.emit("[HLSVideoEngine] seg\(index): march-rate restart (past the window) branch=\(branch)", category: .session)
+        return (false, settleRestart(index: index, branch: branch).served, false)
+    }
+
+    private func settleRestart(index: Int, branch: String) -> (restart: Bool, served: SegmentSource?) {
+        // Only a press inside a burst settles: a jump to another index within the burst window of the
+        // one before. A re-request of the same index (AVPlayer retrying) is not a new press.
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+        stateLock.lock()
+        let previous = _lastJump
+        if previous?.index != index { _lastJump = (index, now) }
+        let settle = _marchRateSettleSeconds
+        stateLock.unlock()
+        guard let previous, previous.index != index, now - previous.time <= marchRateBurstWindowSeconds else {
+            return (true, nil)
+        }
+        if let source = cache.fetchSource(index: index, timeout: settle,
+                                          progressive: fetchesProgressively, whileTarget: true) {
+            EngineLog.emit("[HLSVideoEngine] seg\(index): march-rate arrived while settling branch=\(branch)", category: .session)
+            return (false, source)
+        }
+        guard cache.targetIndex == index else {
+            EngineLog.emit(
+                "[HLSVideoEngine] seg\(index): march-rate superseded by seg\(cache.targetIndex) while settling branch=\(branch)",
+                category: .session)
+            return (false, nil)
+        }
+        return (true, nil)
+    }
+
+    private func isForwardJump(_ index: Int) -> Bool {
+        stateLock.lock()
+        let previousTarget = _targetBeforeChange
+        stateLock.unlock()
+        return previousTarget >= 0 && index > previousTarget + 1
+    }
+
+    private enum MarchVerdict {
+        /// Not a jump this decision applies to: the 7.50.0 wait, for good.
+        case stock
+        /// A jump, but the session has no measurement yet.
+        case unmeasured
+        case wait
+        case restart
+    }
+
+    /// Byte distance between `startIndex` and `targetIndex` from the container's keyframe index,
+    /// or nil when either boundary has no recorded byte offset or offsets are non-monotonic.
+    func keyframeByteDelta(from startIndex: Int, to targetIndex: Int) -> Int64? {
+        guard startIndex >= 0, targetIndex > startIndex,
+              startIndex < segments.count, targetIndex < segments.count,
+              !keyframeBytePositions.isEmpty else { return nil }
+        guard let startPos = keyframeBytePositions[segments[startIndex].startPts],
+              let targetPos = keyframeBytePositions[segments[targetIndex].startPts],
+              startPos >= 0, targetPos > startPos else { return nil }
+        return targetPos - startPos
+    }
+
+    private func marchVerdict(index: Int, front: Int, branch: String, logsWait: Bool = true) -> MarchVerdict {
+        // Guards: the newest declared target, and a forward jump rather than the next segment of
+        // sequential playback (anything past the next one: a remote burst steps 2 to 3 segments at a
+        // time, which a wider guard read as playback). Anything else keeps the 7.50.0 wait.
+        guard cache.targetIndex == index else {
+            EngineLog.emit("[HLSVideoEngine] seg\(index): march-rate stock reason=not-latest-target branch=\(branch)",
+                           category: .session)
+            return .stock
+        }
+        guard isForwardJump(index) else {
+            stateLock.lock()
+            let previousTarget = _targetBeforeChange
+            stateLock.unlock()
+            EngineLog.emit(
+                "[HLSVideoEngine] seg\(index): march-rate stock reason=not-a-jump (prev=\(previousTarget) front=\(front)) "
+                + "branch=\(branch)",
+                category: .session)
+            return .stock
+        }
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+        let highWater = cache.highestStoredIndex
+        let parkedSinceStore = cache.parkedSinceLastStore
+        let restartIndex = lastRestartIndex
+        stateLock.lock()
+        let estimate = _marchTracker.estimate(activeAnchor: restartIndex)
+        let lastStore = _marchTracker.lastSample
+        let lastRestartCost = _lastRestartCostSeconds
+        let budget = lastRestartCost ?? Self.marchRateDefaultBudgetSeconds
+        stateLock.unlock()
+        // Before the active producer's first write it is writing its anchor; after, the next index.
+        let writing = highWater >= restartIndex ? highWater + 1 : restartIndex
+        guard let estimate else {
+            let measuredBps = sourceBytesPerSecond?() ?? 0
+            let resident = sourceResidentBytesAhead?() ?? 0
+            if let byteDelta = keyframeByteDelta(from: writing, to: index),
+               let marchSeconds = MarchRateTracker.bootstrapMarchSeconds(
+                   byteDelta: byteDelta, residentBytes: resident, measuredBytesPerSecond: measuredBps) {
+                let (verdict, restartCostEstimate) = MarchRateTracker.bootstrapVerdict(
+                    marchSeconds: marchSeconds, lastRestartCost: lastRestartCost)
+                if verdict == .restart {
+                    EngineLog.emit(
+                        "[HLSVideoEngine] seg\(index): march-rate bootstrap restart "
+                        + "(front=\(front) writing=\(writing) byteDelta=\(byteDelta)B resident=\(resident)B "
+                        + "rate=\(Int(measuredBps))B/s eta=\(String(format: "%.1f", marchSeconds))s "
+                        + "budget=\(String(format: "%.2f", restartCostEstimate))s) branch=\(branch)",
+                        category: .session)
+                    return .restart
+                }
+                if logsWait {
+                    EngineLog.emit(
+                        "[HLSVideoEngine] seg\(index): march-rate bootstrap wait "
+                        + "(front=\(front) writing=\(writing) byteDelta=\(byteDelta)B "
+                        + "rate=\(Int(measuredBps))B/s eta=\(String(format: "%.1f", marchSeconds))s "
+                        + "budget=\(String(format: "%.2f", restartCostEstimate))s) branch=\(branch)",
+                        category: .session)
+                }
+                return .unmeasured
+            }
+            guard logsWait else { return .unmeasured }
+            EngineLog.emit(
+                "[HLSVideoEngine] seg\(index): march-rate wait reason=no-measurement (front=\(front)) branch=\(branch)",
+                category: .session)
+            return .unmeasured
+        }
+        // A producer parked since its last store has not been writing (a full window, a paused consumer):
+        // the jump just released it, so it starts on the segment now.
+        let sinceStore = parkedSinceStore ? 0 : lastStore.map { $0.index == writing - 1 ? now - $0.time : 0 } ?? 0
+        let decision = Self.marchRateRestarts(
+            distance: index - writing, rate: estimate.rate,
+            secondsSinceLastStore: sinceStore, budgetSeconds: budget)
+        guard decision.restart || logsWait else { return .wait }
+        EngineLog.emit(
+            "[HLSVideoEngine] seg\(index): march-rate \(decision.restart ? "restart" : "wait") "
+            + "(front=\(front) writing=\(writing) d=\(index - front) "
+            + "rate=\(String(format: "%.3f", estimate.rate))/s src=\(estimate.source.rawValue) "
+            + "eta=\(String(format: "%.1f", decision.eta))s budget=\(String(format: "%.2f", budget))s) "
+            + "branch=\(branch)",
+            category: .session
+        )
+        return decision.restart ? .restart : .wait
+    }
+
+    private func logServed(index: Int, source: SegmentSource?, totalStart: DispatchTime,
+                           restarted: Bool) -> SegmentSource? {
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - totalStart.uptimeNanoseconds) / 1_000_000
-        if let bytes = bytes {
+        if case .data(let bytes) = source {
             EngineLog.emit(
                 "[HLSVideoEngine] seg\(index): served \(bytes.count) B (wait=\(String(format: "%.1f", elapsedMs))ms cache=\(cache.count) restarted=\(restarted))",
+                category: .session
+            )
+        } else if source != nil {
+            EngineLog.emit(
+                "[HLSVideoEngine] seg\(index): serving while it is written "
+                + "(wait=\(String(format: "%.1f", elapsedMs))ms cache=\(cache.count) restarted=\(restarted))",
                 category: .session
             )
         } else {
@@ -1638,39 +2971,23 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                 category: .session
             )
         }
-        return bytes
+        return source
     }
 
-    /// AE#408 pure decision: a backward target jump landed on a segment that is still resident. May the
-    /// producer stay anchored where it is?
-    ///
-    /// The residency gate exists for the Continuous-Audio handover refetch (~7-10 segments backward into
-    /// content the ACTIVE pump is still writing): restarting there re-arms the FLAC bridge and glitches
-    /// the audio. Residency of the target segment alone does not carry that, because a scrub band left by
-    /// an EARLIER pump is resident too, and it ends. Nothing else aims the producer at the new target, so
-    /// the band running out is what finally does it: the consumer asks for the first index above it, the
-    /// out-of-range restart fires, and the whole re-anchor is paid at the one moment the buffer is empty.
-    /// Measured on the `aetherctl play` repro (backward seek to seg38 into a 3-segment band, pump anchored
-    /// at seg99): the ask for seg41 arrived 4 s later with 5 s of buffer left. With a longer band the pump
-    /// instead sat parked for 24 s until the #65 backpressure wedge breaker moved it.
-    ///
-    /// Two shapes still keep the producer:
-    ///
-    /// - The resident run reaches the active march front. There is no gap to fall into: the band carries
-    ///   the consumer straight back into the pump's own output. This is the handover case.
-    /// - The run is at least a prefetch window deep. AVPlayer asks for a segment 5-7 ahead of what it is
-    ///   playing, so the existing out-of-range restart runs with a full cushion, and re-anchoring early
-    ///   would re-produce content that is already on disk.
-    static func residentBackwardTargetKeepsProducer(
-        index: Int, residentFrontier: Int, activeMarchFront: Int, prefetchDepth: Int
-    ) -> Bool {
-        if residentFrontier >= activeMarchFront { return true }
-        return residentFrontier - index >= prefetchDepth
-    }
-
+    /// Whether the active producer's march reaches `index`: at or past its base, and no further than
+    /// the forward-wait window ahead of its write front. Measured from the base, as it was, a producer
+    /// that had marched more than eight segments disowned every next index, so a request inside a
+    /// retained scrub band's range restarted it at the segment it was about to write: every nine
+    /// segments, each one an 8 s `nativeScrub` the host saw as `isSeeking` and a stalled seek
+    /// (AE#1217 device run, VP9 transcode after a seek back from 480 s; any route with a band above
+    /// the march and requests that meet the front).
     private func activeProducerCovers(_ index: Int) -> Bool {
         guard let base = activeProducerBase?() else { return false }
-        return base <= index && index - base <= Self.forwardWaitWindow
+        return Self.producerMarchCovers(index: index, base: base, front: activeMarchFront)
+    }
+
+    static func producerMarchCovers(index: Int, base: Int, front: Int) -> Bool {
+        base <= index && index <= max(base, front) + forwardWaitWindow
     }
 
     /// The active producer's write front: the highest index written since its restart (highWater
@@ -1683,8 +3000,26 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// re-anchor: at or behind its anchor-to-front span, or within the forward-wait window
     /// ahead of the front. The engine's seek-deadline backstop asks this before preserving a
     /// "progressing" producer whose march would never reach the pending seek target.
+    ///
+    /// A resident index below the anchor counts when its run reaches the anchor: the band hands the
+    /// consumer straight to the producer, which is where a forward jump onto a resident band aims it
+    /// (`aimProducerPastResidentTarget`).
     func activeMarchCovers(_ index: Int) -> Bool {
-        index >= lastRestartIndex && index <= activeMarchFront + Self.forwardWaitWindow
+        stateLock.lock()
+        let anchor = _lastRestartIndex
+        let pendingGap = _pendingGapRestart
+        stateLock.unlock()
+        if index < anchor {
+            // Only when a producer really is at the anchor, or on its way there. The anchor can be a
+            // gap restart still queued, and a restart the engine fired itself does not move it.
+            let base = activeProducerBase?()
+            let producerAtAnchor = base == anchor
+                || (base == nil && restartActivity?() == true)
+                || pendingGap == anchor
+            guard producerAtAnchor, !(producerFinished?() ?? false) else { return false }
+            return cache.contiguousForwardFrontier(from: index) + 1 >= anchor
+        }
+        return index <= activeMarchFront + Self.forwardWaitWindow
     }
 
     private var currentSegmentCount: Int {
@@ -1943,7 +3278,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         // it to the decision.
         let outOfRunway = late && LiveEdgePolicy.outageCloseOnDepth(
             depthSeconds: depth, targetDuration: targetDuration ?? 0)
-        guard isLive, hasDepth, pastCeiling || outOfRunway else { return false }
+        guard isLive, hasDepth, !outageCloseSuppressed, pastCeiling || outOfRunway else { return false }
         stateLock.lock()
         _liveOutageEndlistLatched = true
         // The episode is accounted for by the line below; leaving it armed would have the fresh item's
@@ -2043,6 +3378,10 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         guard let local else { return ingest }
         return Swift.max(ingest, local)
     }
+
+    /// AE#1304: test-only, `HLSVideoEngine.liveStallClocksLiftedForTesting` as the session read it.
+    /// Always false outside tests.
+    let outageCloseSuppressed: Bool
 
     /// AE#446 round 7: test-only. The close decision is a function of how long the source has been
     /// quiet, and a unit test cannot wait out three target durations to ask it.
@@ -2165,6 +3504,12 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     func armLiveItemAxisStatement() {
         stateLock.lock()
         _servedLiveItemAxisOutputSeconds = nil
+        // A placement request belongs to the item attaching now, and only to it: one an earlier item
+        // left unanswered is dropped rather than answered by a later item's playlist.
+        _firstLiveWindowAttach += 1
+        _firstLiveWindowPlacementArmed = _firstLiveWindowPlacementRequested
+        _firstLiveWindowPlacementRequested = false
+        if !_firstLiveWindowPlacementArmed { _onFirstLiveWindowServed = nil }
         stateLock.unlock()
     }
 
@@ -2179,11 +3524,13 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// cannot tell "no offset" from "the sample did not belong to this item".
     ///
     /// First build wins, because an item's zero is the FIRST playlist it loaded and later builds of a
-    /// sliding window state a smaller offset against the very same content.
+    /// sliding window state a smaller offset against the very same content. An item waiting on its live
+    /// placement takes its axis from the response that places it (`publishFirstLiveWindow`), so this
+    /// setter does nothing while it waits.
     func noteServedLiveItemAxis(firstVisible: Int) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard _servedLiveItemAxisOutputSeconds == nil else { return }
+        guard _servedLiveItemAxisOutputSeconds == nil, !_firstLiveWindowPlacementArmed else { return }
         guard firstVisible >= 0, firstVisible < segments.count else { return }
         _servedLiveItemAxisOutputSeconds = segments[firstVisible].startSeconds
     }
@@ -2244,7 +3591,20 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         stateLock.lock()
         _liveProductionHalted = true
         stateLock.unlock()
-        cancelWaiters()
+        firstSegmentCondition.lock()
+        waitersHaltedForRetune = true
+        firstSegmentCondition.broadcast()
+        firstSegmentCondition.unlock()
+    }
+
+    /// A host-authorized source retry continues this same cache and playlist.
+    func resumeLiveProduction() {
+        stateLock.lock()
+        _liveProductionHalted = false
+        stateLock.unlock()
+        firstSegmentCondition.lock()
+        waitersHaltedForRetune = false
+        firstSegmentCondition.unlock()
     }
     var liveTargetDurationFloorSeconds: Double? {
         // The floor tracks observed cadence regardless of the gate override: patience must cover the real
@@ -2261,17 +3621,57 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         let floor: CadenceFloorTerm = liveCadencePolicy.map { policy in
             policy.targetDurationFloorSeconds.map { CadenceFloorTerm.measured($0) } ?? .pending
         } ?? .unmeasurable
+        let cutHere = liveCadencePolicy == nil
+        let upstreamSegment = liveCadencePolicy?.upstreamSegmentDurationSeconds
         return LiveTargetDurationDerivation(
             value: LiveEdgePolicy.targetDurationSeconds(
                 maxSegmentDuration: maxSegmentDuration,
                 cutTargetSeconds: cutTarget,
-                cadenceFloorSeconds: floor.seconds
+                cadenceFloorSeconds: floor.seconds,
+                segmentsAreCutHere: cutHere,
+                upstreamSegmentSeconds: upstreamSegment
             ),
             maxSegmentDuration: maxSegmentDuration,
             cutTargetFloor: cutTarget,
+            gopHeadroomApplies: LiveEdgePolicy.gopHeadroomApplies(cutTargetSeconds: cutTarget,
+                                                                  segmentsAreCutHere: cutHere),
             cadenceFloor: floor,
+            upstreamSegment: upstreamSegment,
             selfReported: liveCadencePolicy?.selfReportedTargetDurationSeconds
         )
+    }
+
+    /// AE#684 review: the derivation the first-serve gate judges its cushion against, which is the
+    /// full one unless an ingest's join is exhausted short of it
+    /// (`LiveEdgePolicy.targetDurationTheJoinCanPay`). Only the gate asks this: once it has sealed,
+    /// the value is frozen, and a later build's fuller candidate is the drift line's to report.
+    ///
+    /// `joinIsSpent` has to have been read BEFORE `snap` was taken. The fact is monotone, so a
+    /// snapshot taken after it was true holds everything the join will ever cut; asked the other way
+    /// round, the cutter can append its last segment and park between the two reads, and the seal is
+    /// paid from the sum without it (4 where the window holds 5).
+    func firstServeTargetDuration(
+        _ snap: (count: Int, summed: Double, maxDuration: Double),
+        joinIsSpent: Bool?
+    ) -> LiveTargetDurationDerivation {
+        var derivation = currentLiveTargetDuration(maxSegmentDuration: snap.maxDuration)
+        guard derivation.upstreamSegment != nil,
+              snap.count >= LiveEdgePolicy.minStartupSegments,
+              joinIsSpent == true
+        else { return derivation }
+        let backlog = liveCadencePolicy?.joinBacklogSeconds ?? 0
+        let base = LiveEdgePolicy.targetDurationSeconds(
+            maxSegmentDuration: snap.maxDuration,
+            cutTargetSeconds: derivation.cutTargetFloor,
+            cadenceFloorSeconds: derivation.cadenceFloor.seconds,
+            segmentsAreCutHere: false,
+            upstreamSegmentSeconds: nil)
+        let paid = LiveEdgePolicy.targetDurationTheJoinCanPay(
+            full: derivation.value, withoutUpstreamSegment: base, finalizedSeconds: snap.summed)
+        guard paid < derivation.value else { return derivation }
+        derivation.joinBound = (backlog, snap.summed, derivation.value)
+        derivation.value = paid
+        return derivation
     }
 
     /// Takes the seal and, on the call that actually takes it, publishes the derivation. The value is
@@ -2284,6 +3684,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         stateLock.unlock()
         if resolved.didSeal {
             EngineLog.emit("[HLSVideoEngine] \(derivation.account)", category: .session)
+            decideBurstHoldback(targetDuration: resolved.value)
         }
         return resolved.value
     }
@@ -2303,6 +3704,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                 + "\(resolved.value)s, later candidate \(candidate.value)s "
                 + "(max segment \(String(format: "%.3f", maxSegmentDuration))s, "
                 + candidate.cadenceFloor.account
+                + (candidate.upstreamSegmentAccount.map { ", " + $0 } ?? "")
                 + ")",
                 category: .session
             )
@@ -2338,12 +3740,27 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         return (segments.count, summed, maxDuration)
     }
 
+    /// Only completed, independently decodable media participates. The optional duration threshold
+    /// never cuts a GOP early or weakens the standard/full-holdback path. A host cushion is a request to
+    /// start further back, so a shallow window qualifies only once it already holds the cushion: the
+    /// join lands at the head of that window, which is then at least the cushion behind the edge. A
+    /// cushion used to bar the bounded start outright, and a 2.5 s one on a 10 s GOP (holdback 30 s)
+    /// held every join for a third segment it did not need.
+    private func hasBoundedStartupMedia(_ snapshot: (count: Int, summed: Double, maxDuration: Double)) -> Bool {
+        if let cushion = liveEdgeCushionSeconds,
+           !(LiveEdgePolicy.servedSeconds(snapshot.summed) >= cushion) { return false }
+        if snapshot.count >= LiveEdgePolicy.minStartupSegments { return true }
+        guard snapshot.count == 1, let minimum = singleSegmentStartupMinimumSeconds else { return false }
+        return snapshot.summed.isFinite && snapshot.summed >= minimum
+    }
+
     /// Block until the first live window holds the live-edge holdback (3 x TARGETDURATION) of content, so
     /// AVPlayer's initial seek to edge-minus-holdback lands inside the window instead of its stall-danger
     /// zone (-16832; AE#189). A `.fastZap` session may take the explicitly bounded shallow-window path
     /// after two segments and one clamped segment-duration grace (AE#208). `.standard` never takes it.
-    /// Both paths avoid -12888 on an empty or single-segment playlist. The gate and served playlist use
-    /// the same sealed TARGETDURATION.
+    /// A caller may also admit one sufficiently long finalized segment through the same bounded path.
+    /// Empty and short single-segment windows still wait. The gate and served playlist use the same
+    /// sealed TARGETDURATION; this changes initial admission only, not live-edge safety or reloads.
     func waitForFirstLiveSegment(timeout: TimeInterval) -> Bool {
         guard isLive else { return true }
         let deadline = Date().addingTimeInterval(timeout)
@@ -2358,52 +3775,122 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         parkedWaiters += 1
         defer { parkedWaiters -= 1 }
         while true {
-            if waitersCancelled { return false }
+            if waitersCancelled || waitersHaltedForRetune {
+                // A window held for a connect backlog is served when the source stops: the backlog has
+                // landed as far as it ever will. A stop cancels, and takes the hold with it.
+                if !waitersCancelled, connectBacklogHold != nil {
+                    return serveConnectBacklogWindow(since: enteredAt, cutShortBy: "the source stopped")
+                }
+                endConnectBacklogHold()
+                return false
+            }
+            if !didLogStartupPolicy {
+                didLogStartupPolicy = true
+                let grace = LiveEdgePolicy.seconds(startupGraceSeconds)
+                let single = singleSegmentStartupMinimumSeconds.map(LiveEdgePolicy.seconds) ?? "off"
+                let cushion = liveEdgeCushionSeconds.map(LiveEdgePolicy.seconds) ?? "off"
+                EngineLog.emit("[HLSVideoEngine] live startup policy: bounded=\(allowsBoundedDegradedStart) grace=\(grace) singleSegmentMinimum=\(single) holdbackFloor=\(boundedStartFloorsAtHoldback) edgeCushion=\(cushion)", category: .session)
+            }
+            // AE#684 latched ingest sessions; AE#686 extends it to a source the engine cuts itself,
+            // where the second grace bought nothing on device but a session 1 s further from the edge.
+            if firstManifestServed, liveCadencePolicy != nil || firstServeLatchCoversEngineCut || livePlaylistGeneration > 0 {
+                accountForRepeatServe(since: enteredAt, note: "first-serve latch")
+                return true
+            }
+            // A window admitted while a connect backlog was landing stays admitted. The hold is judged on
+            // the latest window until it ends, and never goes back to waiting for a cushion or a grace,
+            // so its bound is the whole wait it adds.
+            if connectBacklogHold != nil {
+                guard Date() < deadline else {
+                    return serveConnectBacklogWindow(since: enteredAt, cutShortBy: "the first-serve deadline passed")
+                }
+                let spent = liveCadencePolicy?.joinIsSpent
+                let snap = liveCushionSnapshot()
+                let target = firstServeTargetDuration(snap, joinIsSpent: spent)
+                if connectBacklogHoldsServe(targetDuration: target.value, admitting: nil) {
+                    waitOutConnectBacklogPoll(deadline: deadline)
+                    continue
+                }
+                return serveConnectBacklogWindow(since: enteredAt)
+            }
+            // Spent first, snapshot second (see `firstServeTargetDuration`).
+            let spent = liveCadencePolicy?.joinIsSpent
             let snap = liveCushionSnapshot()
-            let target = currentLiveTargetDuration(maxSegmentDuration: snap.maxDuration)
+            let target = firstServeTargetDuration(snap, joinIsSpent: spent)
             if LiveEdgePolicy.startupCushionSatisfied(segmentCount: snap.count,
                                                        summedDurationSeconds: snap.summed,
                                                        targetDuration: target.value,
-                                                       windowSegmentCount: window) {
+                                                       windowSegmentCount: window,
+                                                       edgeCushionSeconds: liveEdgeCushionSeconds) {
+                if connectBacklogHoldsServe(targetDuration: target.value, admitting: nil) { continue }
                 let sealed = sealLiveTargetDuration(target)
-                accountForFirstServe(since: enteredAt, snapshot: snap, targetDuration: sealed)
+                accountForFirstServe(since: enteredAt, snapshot: snap, targetDuration: sealed,
+                                     note: connectBacklogHoldEnding)
                 return true
             }
             if allowsBoundedDegradedStart,
                !boundedStartFloorsAtHoldback,
-               snap.count >= LiveEdgePolicy.minStartupSegments,
+               hasBoundedStartupMedia(snap),
                degradedDeadline == nil {
-                let grace = LiveEdgePolicy.fastZapDegradedGraceSeconds(
-                    maxSegmentDuration: snap.maxDuration
-                )
-                degradedGrace = grace
-                degradedDeadline = Date().addingTimeInterval(grace)
+                degradedGrace = startupGraceSeconds
+                degradedDeadline = Date().addingTimeInterval(startupGraceSeconds)
             }
-            let effectiveDeadline = degradedDeadline.map { min(deadline, $0) } ?? deadline
+            // AE#936: after a burst on a long GOP the next keyframe is further off than the grace, so
+            // waiting it out serves the same window later.
+            if let degradedDeadline, let degradedGrace,
+               hasBoundedStartupMedia(snap),
+               fastZapGraceIsFutile(remainingSeconds: degradedDeadline.timeIntervalSinceNow) {
+                let spentGrace = degradedGrace - max(0, degradedDeadline.timeIntervalSinceNow)
+                let note = "fastZap bounded start, \(LiveEdgePolicy.seconds(degradedGrace))s grace ended after "
+                    + "\(LiveEdgePolicy.seconds(spentGrace))s: next keyframe out of reach"
+                if connectBacklogHoldsServe(targetDuration: target.value, admitting: note) { continue }
+                let sealed = sealLiveTargetDuration(target)
+                accountForFirstServe(since: enteredAt, snapshot: snap, targetDuration: sealed,
+                                     note: Self.joinedNotes(note, connectBacklogHoldEnding))
+                return true
+            }
+            var effectiveDeadline = degradedDeadline.map { min(deadline, $0) } ?? deadline
+            // The read head signals no condition, so a running grace looks again shortly.
+            if degradedDeadline != nil {
+                effectiveDeadline = min(effectiveDeadline, Date().addingTimeInterval(Self.graceReadHeadPollSeconds))
+            }
+            // AE#684: a join becomes spent when the cutter parks on an empty reader, which is no
+            // event this condition hears. While that is still to come, look again shortly.
+            if spent == false {
+                effectiveDeadline = min(effectiveDeadline, Date().addingTimeInterval(Self.joinSpentPollSeconds))
+            }
             if !firstSegmentCondition.wait(until: effectiveDeadline) {
                 // Re-read after the timed-out wait: an append racing the deadline would otherwise be judged
                 // on the stale snapshot (waitForLiveSegment below already does this).
+                let afterSpent = liveCadencePolicy?.joinIsSpent
                 let after = liveCushionSnapshot()
-                let afterTarget = currentLiveTargetDuration(maxSegmentDuration: after.maxDuration)
+                let afterTarget = firstServeTargetDuration(after, joinIsSpent: afterSpent)
                 if LiveEdgePolicy.startupCushionSatisfied(segmentCount: after.count,
                                                           summedDurationSeconds: after.summed,
                                                           targetDuration: afterTarget.value,
-                                                          windowSegmentCount: window) {
+                                                          windowSegmentCount: window,
+                                                          edgeCushionSeconds: liveEdgeCushionSeconds) {
+                    // The outer deadline outranks a hold, which in any case ends within its own bound.
+                    if Date() < deadline, connectBacklogHoldsServe(targetDuration: afterTarget.value, admitting: nil) {
+                        continue
+                    }
                     let sealed = sealLiveTargetDuration(afterTarget)
-                    accountForFirstServe(since: enteredAt, snapshot: after, targetDuration: sealed)
+                    accountForFirstServe(since: enteredAt, snapshot: after, targetDuration: sealed,
+                                         note: connectBacklogHoldEnding)
                     return true
                 }
                 if let degradedDeadline,
                    Date() >= degradedDeadline,
-                   after.count >= LiveEdgePolicy.minStartupSegments {
+                   hasBoundedStartupMedia(after) {
+                    let note = "fastZap bounded start after \(LiveEdgePolicy.seconds(degradedGrace ?? 0))s grace"
+                    if Date() < deadline, connectBacklogHoldsServe(targetDuration: afterTarget.value, admitting: note) {
+                        continue
+                    }
                     let sealed = sealLiveTargetDuration(afterTarget)
                     // AE#374: the grace is the last leg of this wait, not the wait. Reporting it alone
                     // left a bounded start reading as a half-second one when it had held for twelve.
-                    accountForFirstServe(
-                        since: enteredAt, snapshot: after, targetDuration: sealed,
-                        note: "fastZap bounded start after "
-                            + "\(LiveEdgePolicy.seconds(degradedGrace ?? 0))s grace"
-                    )
+                    accountForFirstServe(since: enteredAt, snapshot: after, targetDuration: sealed,
+                                         note: Self.joinedNotes(note, connectBacklogHoldEnding))
                     return true
                 }
                 guard Date() >= deadline else { continue }
@@ -2429,6 +3916,277 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         }
     }
 
+    /// How often the gate asks an ingest whether its join is spent. Well under a frame of start latency.
+    static let joinSpentPollSeconds: TimeInterval = 0.025
+    /// AE#936: how often a running fastZap grace re-reads the read head, which signals no condition.
+    static let graceReadHeadPollSeconds: TimeInterval = 0.05
+
+    /// AE#936: the cutter read a video packet at `ptsSeconds` (the axis `appendLiveSegment` starts use).
+    func noteLiveReadHead(ptsSeconds: Double) {
+        stateLock.lock()
+        let now = _readHeadClock()
+        _liveReadHead.note(ptsSeconds: ptsSeconds, at: now)
+        stateLock.unlock()
+        noteBurstReadHead(ptsSeconds: ptsSeconds, at: now)
+    }
+
+    /// Replaces the read head's uptime clock, so a test can step the connect-backlog hold instead of
+    /// racing it. Set before anything is noted.
+    func setReadHeadClockForTesting(_ clock: @escaping @Sendable () -> TimeInterval) {
+        stateLock.lock(); _readHeadClock = clock; stateLock.unlock()
+    }
+
+    /// Arms the connect-backlog hold for an initial live join (see
+    /// `LiveEdgePolicy.connectBacklogStillLanding`). Only a `.fastZap` join of a source the engine cuts
+    /// itself, with no host cushion, takes it: `.standard` already waits for a full holdback, an ingest
+    /// has its own join rules (#521), and a cushion is a host's own say in where the join lands. A
+    /// rejoin builds a fresh provider and never arms it. Returns whether the join is covered, which is
+    /// also whether its mount seek waits for the first playlist (`requestFirstLiveWindowPlacement`).
+    @discardableResult
+    func armConnectBacklogHold() -> Bool {
+        let covered = isLive && allowsBoundedDegradedStart && liveCadencePolicy == nil
+            && liveEdgeCushionSeconds == nil
+        stateLock.lock()
+        _holdsFirstServeForConnectBacklog = covered
+        stateLock.unlock()
+        return covered
+    }
+
+    /// Whether `armConnectBacklogHold` armed the hold for this join.
+    var connectBacklogHoldArmed: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _holdsFirstServeForConnectBacklog
+    }
+
+    /// Whether the first-serve gate has held its manifest for a connect backlog at least once, for
+    /// tests that read the decision instead of timing it.
+    var firstServeHeldForConnectBacklog: Bool { connectBacklogHoldCheckCount > 0 }
+
+    /// How many times the gate has found a connect backlog still landing.
+    var connectBacklogHoldCheckCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _connectBacklogHoldChecks
+    }
+
+    /// The waits a hold has asked of the gate's condition between two looks: how many, and the shortest.
+    var connectBacklogLookWaits: (count: Int, shortestSeconds: TimeInterval?) {
+        firstSegmentCondition.lookWaits
+    }
+
+    /// Whether the first serve went out because a connect-backlog hold ended, rather than from another
+    /// exit of the gate.
+    var firstServeEndedConnectBacklogHold: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _firstServeEndedConnectBacklogHold
+    }
+
+    /// Whether a serve exit has to wait for a connect backlog that is still landing. Called with
+    /// `firstSegmentCondition` held: at each moment the gate would otherwise serve, and on each look of
+    /// a hold in progress. The first `true` admits the window and starts the hold, so its bound counts
+    /// from when the manifest could have gone out; `admitting` is that exit's note. A backlog that lands
+    /// too slowly to move the start is not waited for (`connectBacklogCanMoveTheStart`).
+    /// `targetDuration` is the one a serve now would seal, which sets the holdback that takes.
+    private func connectBacklogHoldsServe(targetDuration: Int, admitting: String?) -> Bool {
+        guard !firstManifestServed else { return false }
+        let facts = liveWindowCacheFacts()
+        stateLock.lock()
+        let armed = _holdsFirstServeForConnectBacklog
+        let now = _readHeadClock()
+        let rate = _liveReadHead.rateSinceSample(olderThan: LiveEdgePolicy.connectBacklogCalmWindowSeconds, now: now)
+        let pace = _liveReadHead.deliveryRate(now: now, window: LiveEdgePolicy.connectBacklogPaceWindowSeconds,
+                                              minimumSpan: LiveEdgePolicy.connectBacklogCalmWindowSeconds)
+        let window = connectBacklogWindowLocked(facts)
+        stateLock.unlock()
+        // A burst probe waits for the backlog to land too: only a landed one says whether the source
+        // still flows. A backlog too slow to land within the bound is served at once all the same: the
+        // probe would end at the bound with the source still read fast, and so judge it flowing anyway.
+        let probing = burstProbeArmed
+        guard armed || probing else { return false }
+        let held = connectBacklogHold.map { max(0, now - $0.startedAt) } ?? 0
+        let read = rate.map { String(format: "%.1fx", $0) } ?? "not yet measurable"
+        if LiveEdgePolicy.connectBacklogStillLanding(readRate: rate, heldSeconds: held) {
+            // Too slow to move the start before the bound: holding would start from the same head, later.
+            if let pace, pace.isFinite, let window,
+               !LiveEdgePolicy.connectBacklogCanMoveTheStart(
+                   readRate: pace, heldSeconds: held, window: window,
+                   holdBackMilliseconds: LiveEdgePolicy.servedMilliseconds(LiveEdgePolicy.holdBackSeconds(
+                       targetDuration: targetDuration, edgeCushionSeconds: liveEdgeCushionSeconds))) {
+                let paced = String(format: "%.1fx", pace)
+                connectBacklogHoldEnding = connectBacklogHold == nil
+                    ? "connect backlog landing too slowly to move the start (read \(paced))"
+                    : "held \(LiveEdgePolicy.seconds(held))s, then the connect backlog landed too slowly to move the start (read \(paced))"
+                return false
+            }
+            if connectBacklogHold == nil { connectBacklogHold = (now, admitting) }
+            stateLock.lock()
+            _connectBacklogHoldChecks += 1
+            stateLock.unlock()
+            return true
+        }
+        guard connectBacklogHold != nil else { return false }
+        connectBacklogHoldEnding = held >= LiveEdgePolicy.connectBacklogMaximumHoldSeconds
+            ? "connect backlog still landing after the \(LiveEdgePolicy.seconds(held))s hold (read \(read))"
+            : "held \(LiveEdgePolicy.seconds(held))s for the connect backlog to land (read \(read))"
+        return false
+    }
+
+    /// One look of a hold: the read head signals no condition, so the gate waits the poll interval, or
+    /// less when the hold's bound or the gate's deadline is nearer. The budget comes from one reading of
+    /// the wall clock, so the wait asked for is the one computed. Called with `firstSegmentCondition`.
+    private func waitOutConnectBacklogPoll(deadline: Date) {
+        stateLock.lock()
+        let held = connectBacklogHold.map { max(0, _readHeadClock() - $0.startedAt) } ?? 0
+        stateLock.unlock()
+        let now = Date()
+        let budget = max(0, min(Self.connectBacklogPollSeconds(heldSeconds: held), deadline.timeIntervalSince(now)))
+        _ = firstSegmentCondition.waitForLook(seconds: budget, from: now)
+    }
+
+    /// The wait between two looks of a hold that has run `heldSeconds`: the read-head poll interval,
+    /// cut to what is left of the hold's bound.
+    static func connectBacklogPollSeconds(heldSeconds: TimeInterval) -> TimeInterval {
+        min(graceReadHeadPollSeconds, max(0, LiveEdgePolicy.connectBacklogMaximumHoldSeconds - heldSeconds))
+    }
+
+    /// Ends a hold by serving the window it held, as it stands now: when the hold itself ended
+    /// (`cutShortBy` nil, its note in `connectBacklogHoldEnding`), or when something cut it short.
+    /// Called with `firstSegmentCondition`.
+    private func serveConnectBacklogWindow(since enteredAt: DispatchTime, cutShortBy reason: String? = nil) -> Bool {
+        stateLock.lock()
+        let now = _readHeadClock()
+        stateLock.unlock()
+        let admitting = connectBacklogHold?.admittingNote
+        let held = connectBacklogHold.map { max(0, now - $0.startedAt) } ?? 0
+        let ended = reason.map { "held \(LiveEdgePolicy.seconds(held))s for the connect backlog, then \($0)" }
+            ?? connectBacklogHoldEnding
+        let note = [admitting, ended].compactMap { $0 }.joined(separator: ", ")
+        endConnectBacklogHold()
+        stateLock.lock()
+        _firstServeEndedConnectBacklogHold = true
+        stateLock.unlock()
+        let spent = liveCadencePolicy?.joinIsSpent
+        let snap = liveCushionSnapshot()
+        let target = firstServeTargetDuration(snap, joinIsSpent: spent)
+        let sealed = sealLiveTargetDuration(target)
+        accountForFirstServe(since: enteredAt, snapshot: snap, targetDuration: sealed,
+                             note: note.isEmpty ? nil : note)
+        return true
+    }
+
+    /// Clears the hold, so nothing of it outlives the wait that ran it. Called with `firstSegmentCondition`.
+    private func endConnectBacklogHold() {
+        connectBacklogHold = nil
+        connectBacklogHoldEnding = nil
+    }
+
+    /// The first window as the playlist would list it now, for the slow-link check. Nil before a
+    /// segment exists. Call with `stateLock` held, `facts` read before it.
+    private func connectBacklogWindowLocked(_ facts: (observedBytes: Int?, residentFloor: Int?))
+        -> LiveEdgePolicy.ConnectBacklogWindow? {
+        let sized = liveWindowLocked(facts)
+        guard sized.first < segments.count, let last = segments.last else { return nil }
+        let durations = segments[sized.first...].map(\.durationSeconds)
+        let open = _liveReadHead.latestPtsSeconds.map { max(0, $0 - (last.startSeconds + last.durationSeconds)) } ?? 0
+        return LiveEdgePolicy.ConnectBacklogWindow(
+            listedSegments: durations.count, windowSegments: sized.segmentCount,
+            finalizedMillisecondsPastHead: durations.dropFirst().reduce(0) { $0 + LiveEdgePolicy.servedMilliseconds($1) },
+            openSegmentSeconds: open,
+            shortestSegmentMilliseconds: LiveEdgePolicy.servedMilliseconds(durations.min() ?? 0),
+            longestSegmentSeconds: durations.max() ?? 0)
+    }
+
+    private static func joinedNotes(_ first: String, _ second: String?) -> String {
+        second.map { "\(first), \($0)" } ?? first
+    }
+
+    // MARK: - First live playlist placement
+
+    /// Asks where the first live playlist the next item loads leaves AVPlayer. The next item to attach
+    /// takes the request (`armLiveItemAxisStatement`), and the first video media playlist the server
+    /// writes for that item answers it once (`publishFirstLiveWindow`), through `handler`, off the main
+    /// thread. AVPlayer places a live item against that playlist, and the window can still grow between
+    /// the first serve and its request, so the placement is read from the playlist itself rather than
+    /// from an earlier look at the window.
+    func requestFirstLiveWindowPlacement(_ handler: @escaping @Sendable (FirstLiveWindowPlacement) -> Void) {
+        stateLock.lock()
+        _firstLiveWindowPlacementRequested = true
+        _firstLiveWindowPlacementArmed = false
+        _firstLiveWindowPlacement = nil
+        _onFirstLiveWindowServed = handler
+        stateLock.unlock()
+    }
+
+    /// The attach whose item waits on its placement, nil when none does. A video media playlist built
+    /// while one waits becomes a candidate (`FirstLiveWindowCandidate`), published once it is written.
+    var firstLiveWindowAttach: Int? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _firstLiveWindowPlacementArmed ? _firstLiveWindowAttach : nil
+    }
+
+    /// Publishes a video media playlist the server has written in full for the item that asked: what it
+    /// listed is where AVPlayer placed that item. The first response published for the attach wins.
+    /// Each publishes after its own write, which is not always the order the writes completed: two
+    /// connection threads can publish in the opposite order. A response that failed to go out never
+    /// gets here, which leaves the request for the retry. A candidate built for an earlier
+    /// attach, or for a playlist generation since retired, is ignored. So is a response that lists no
+    /// segment: it has no first segment to state the item's axis, and the request stays armed for one
+    /// that does. The placement and the item axis are committed together, from the same response
+    /// (`noteServedLiveItemAxis` is not latched by builds while the placement waits).
+    func publishFirstLiveWindow(_ candidate: FirstLiveWindowCandidate) {
+        stateLock.lock()
+        guard _firstLiveWindowPlacementArmed, candidate.attach == _firstLiveWindowAttach,
+              candidate.generation == retiredLivePlaylists.count,
+              !candidate.entryMilliseconds.isEmpty, candidate.firstVisible >= 0,
+              candidate.firstVisible + candidate.entryMilliseconds.count <= segments.count
+        else { stateLock.unlock(); return }
+        _firstLiveWindowPlacementArmed = false
+        _servedLiveItemAxisOutputSeconds = segments[candidate.firstVisible].startSeconds
+        let placement = FirstLiveWindowPlacement(
+            entryCount: candidate.entryMilliseconds.count,
+            listedMilliseconds: candidate.entryMilliseconds.reduce(0, +),
+            holdBackMilliseconds: candidate.holdBackMilliseconds,
+            joinsPastHead: candidate.holdBackMilliseconds.map {
+                LiveReloadPolicy.playerJoinsPastWindowHead(entryMilliseconds: candidate.entryMilliseconds,
+                                                           holdBackMilliseconds: $0)
+            } ?? false)
+        _firstLiveWindowPlacement = placement
+        let handler = _onFirstLiveWindowServed
+        _onFirstLiveWindowServed = nil
+        stateLock.unlock()
+        handler?(placement)
+    }
+
+    /// What the first live playlist of the asking item listed, once it has been written.
+    var firstLiveWindowPlacement: FirstLiveWindowPlacement? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _firstLiveWindowPlacement
+    }
+
+    /// AE#936: whether the rest of a running fastZap grace can still finalize a segment.
+    private func fastZapGraceIsFutile(remainingSeconds: TimeInterval) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let now = _readHeadClock()
+        guard let last = segments.last,
+              let head = _liveReadHead.latestPtsSeconds,
+              let shortest = segments.map(\.durationSeconds).min() else { return false }
+        return LiveEdgePolicy.fastZapGraceIsFutile(
+            openSegmentSeconds: head - (last.startSeconds + last.durationSeconds),
+            shortestSegmentSeconds: shortest,
+            deliveryRate: _liveReadHead.deliveryRate(
+                now: now,
+                window: LiveEdgePolicy.graceRateWindowSeconds,
+                minimumSpan: LiveEdgePolicy.graceRateMinimumSpanSeconds
+            ),
+            remainingGraceSeconds: remainingSeconds
+        )
+    }
+
     /// AE#374: one account per live session, emitted at whichever exit ends the first-serve gate.
     ///
     /// Every `/media.m3u8` request without an `_HLS_msn` re-enters the gate, so without the latch a
@@ -2441,16 +4199,37 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         warning: Bool = false,
         note: String? = nil
     ) {
-        guard !didAccountForFirstServe else { return }
+        firstManifestServed = true
+        // The hold's note describes the first serve; a repeat serve must not carry it again.
+        endConnectBacklogHold()
+        firstSegmentCondition.broadcast()
+        guard !didAccountForFirstServe else {
+            accountForRepeatServe(since: entered, note: note)
+            return
+        }
         didAccountForFirstServe = true
         let account = LiveEdgePolicy.firstServeAccount(
             waitedSeconds: Self.secondsSince(entered),
             segmentCount: snapshot.count,
             summedDurationSeconds: snapshot.summed,
-            targetDuration: targetDuration
+            targetDuration: targetDuration,
+            edgeCushionSeconds: liveEdgeCushionSeconds
         )
         EngineLog.emit(
             "[HLSVideoEngine] \(warning ? "WARNING: " : "")\(account)"
+            + (note.map { ", \($0)" } ?? ""),
+            category: .session
+        )
+    }
+
+    /// AE#686: AVPlayer opens with two plain manifest requests, and how long the second one waited is
+    /// the measurement the latch arm is about. Reported once, from whichever exit let it through.
+    private func accountForRepeatServe(since entered: DispatchTime, note: String?) {
+        guard !didAccountForRepeatServe else { return }
+        didAccountForRepeatServe = true
+        EngineLog.emit(
+            "[HLSVideoEngine] repeat live manifest request held "
+            + "\(LiveEdgePolicy.seconds(Self.secondsSince(entered)))s"
             + (note.map { ", \($0)" } ?? ""),
             category: .session
         )
@@ -2497,7 +4276,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         parkedWaiters += 1
         defer { parkedWaiters -= 1 }
         while true {
-            if waitersCancelled { return false }
+            if waitersCancelled || waitersHaltedForRetune { return false }
             stateLock.lock()
             let count = segments.count
             stateLock.unlock()
@@ -2520,21 +4299,67 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
 
     /// AE#446: how often a blocking-reload hold re-asks whether the source is still alive.
     static let liveHoldRecheckSeconds: TimeInterval = 1.0
+    /// AE#682. Set once by the session after the routing decision, before the playback URL leaves
+    /// `start()`; cleared when the session falls back to the media playlist or stops.
+    func setIFrameSource(_ source: IFrameSegmentSource?) {
+        iFrameSourceLock.lock()
+        _iFrameSource = source
+        iFrameSourceLock.unlock()
+    }
+
+    private var iFrameSource: IFrameSegmentSource? {
+        iFrameSourceLock.lock(); defer { iFrameSourceLock.unlock() }
+        return _iFrameSource
+    }
+
+    var iFrameRenditionServed: Bool { iFrameSource != nil }
+    var iFrameRenditionFormat: IFrameRenditionFormat? { iFrameSource?.format }
+    func iFrameInitSegment() -> Data? { iFrameSource?.initSegment() }
+    func iFrameSegment(at index: Int, isAbandoned: @escaping () -> Bool) -> Data? {
+        iFrameSource?.fragment(at: index, isAbandoned: isAbandoned)
+    }
+
     var masterCodecs: String? { codecsString }
     var masterSupplementalCodecs: String? { supplementalCodecsString }
     var masterResolution: (width: Int, height: Int)? {
         return (resolution.0, resolution.1)
     }
     var masterVideoRange: HLSVideoRange? { videoRange }
+    var masterVideoLayout: String? { videoLayout }
     /// 25 Mbps fallback: under-declaring fires -12318 "Segment exceeds specified bandwidth" on every segment.
     var masterAverageBandwidth: Int? {
         sourceBitrate > 0 ? Int(sourceBitrate) : 25_000_000
     }
 
-    /// 2x average as peak estimate (4K HDR action bursts to ~2x); 5 Mbps floor for corrupt-bitrate sources.
     var masterBandwidth: Int? {
-        let avg = masterAverageBandwidth ?? 25_000_000
-        return max(avg * 2, 5_000_000)
+        Self.declaredPeakBandwidth(averageBandwidth: masterAverageBandwidth ?? 25_000_000,
+                                   sourcePeakBitrate: sourcePeakBitrate,
+                                   bridgedAudioPeakBitrate: bridgedAudioPeakBitrate)
+    }
+
+    /// Headroom over the measured peak for the fMP4 boxes and for Cue positions that sit on a Cluster
+    /// rather than on the keyframe itself.
+    static let measuredPeakHeadroom = 1.2
+
+    /// The most a measurement may raise the declaration to: four times the average, 40 Mbps at least,
+    /// and never past 160 Mbps. A declaration AVPlayer cannot meet is worse than an exceeded one: at
+    /// 2.25 Gbps it never picked the variant at all (the disc title in 7.35.x).
+    static func measuredPeakCeiling(averageBandwidth: Int) -> Int {
+        min(max(averageBandwidth * 4, 40_000_000), 160_000_000)
+    }
+
+    /// The variant's `BANDWIDTH`, a peak AVPlayer checks every segment against (-12318). Twice the
+    /// average, 5 Mbps at least, stays the floor (4K HDR action bursts to ~2x). AE#783: where the
+    /// index measures each segment, the highest of them plus the bridged track's ceiling raises it,
+    /// up to `measuredPeakCeiling`; a VBR ending ran past twice the average, and a FLAC track can
+    /// weigh several times the Opus it replaced.
+    static func declaredPeakBandwidth(averageBandwidth: Int, sourcePeakBitrate: Int64?,
+                                      bridgedAudioPeakBitrate: Int64) -> Int {
+        let estimate = max(averageBandwidth * 2, 5_000_000)
+        guard let peak = sourcePeakBitrate, peak > 0 else { return estimate }
+        let measured = Double(peak) * measuredPeakHeadroom + Double(max(0, bridgedAudioPeakBitrate))
+        let ceiling = measuredPeakCeiling(averageBandwidth: averageBandwidth)
+        return max(estimate, Int(min(measured, Double(ceiling))))
     }
     var masterFrameRate: Double? { frameRate }
     var masterHDCPLevel: String? { hdcpLevel }
@@ -2543,11 +4368,71 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// AE#458: NAME is required and must be unique in the group, and with one muxed track it always is.
     /// AVKit labels the option from LANGUAGE, not from NAME, so this only has to be human-readable;
     /// the localized language name is what the subtitle renditions already use.
-    var masterAudioRendition: (language: String, name: String)? {
-        guard let audioLanguage else { return nil }
-        let name = Locale.current.localizedString(forIdentifier: audioLanguage) ?? audioLanguage
-        return (language: audioLanguage, name: name)
+    /// AE#726: an untagged track gets no rendition, except a stream-copied E-AC-3 JOC one. Its CHANNELS is
+    /// the only place the master can say "object audio", and without the tag AVFoundation renders the bed.
+    var masterAudioRendition: (language: String?, name: String)? {
+        // AE#1049: with the menu on, the served track keeps the name it had as an alternate, so
+        // a switch does not rename the entries under the viewer (measured: "English" read
+        // "English 2" after a switch onto the other English track).
+        if let rendition = languageOrAtmosRendition,
+           let served = audioMenuChoices.first(where: { $0.trackID == servedAudioTrackID }) {
+            return (language: rendition.language, name: served.name)
+        }
+        return languageOrAtmosRendition
     }
+
+    private var languageOrAtmosRendition: (language: String?, name: String)? {
+        if let audioLanguage {
+            let name = Locale.current.localizedString(forIdentifier: audioLanguage) ?? audioLanguage
+            return (language: audioLanguage, name: name)
+        }
+        return audioIsAtmosStreamCopy ? (language: nil, name: Self.untaggedAtmosRenditionName) : nil
+    }
+
+    static let untaggedAtmosRenditionName = "Dolby Atmos"
+
+    /// AE#1049: the other audio tracks, named uniquely against the served rendition and each other.
+    /// Nothing without a served rendition: the alternates join its group and cannot form one alone.
+    var masterAudioAlternates: [AudioRenditionChoice] {
+        guard masterAudioRendition != nil,
+              audioMenuChoices.contains(where: { $0.trackID == servedAudioTrackID }) else { return [] }
+        return audioMenuChoices.filter { $0.trackID != servedAudioTrackID }
+    }
+
+    /// HLS requires NAME to be unique in a group, and AVFoundation folds equal names into one option.
+    /// Applied to the whole track list once, so every track keeps its name whichever one is served.
+    static func uniquelyNamed(_ choices: [AudioRenditionChoice]) -> [AudioRenditionChoice] {
+        var taken: Set<String> = []
+        return choices.map { choice in
+            var name = choice.name
+            var n = 2
+            while taken.contains(name) { name = "\(choice.name) \(n)"; n += 1 }
+            taken.insert(name)
+            return AudioRenditionChoice(trackID: choice.trackID, language: choice.language,
+                                        name: name, channels: choice.channels)
+        }
+    }
+
+    /// Apple HLS Authoring Spec 2.13 ("CHANNELS ... MUST be present") plus Dolby's DD+ Online
+    /// Delivery Kit: the value is the count of decodable objects, a slash, then `JOC`. 16 is the
+    /// object count Dolby's own Atmos masters and Apple's examples carry, and it is what the engine
+    /// can state without the JOC complexity index, which FFmpeg's `handle_eac3` reads from the
+    /// independent substream only and therefore leaves at 0 for this class of source.
+    /// A stream that is not object audio gets its plain served channel count, which is equally
+    /// required and equally absent before this.
+    var masterAudioChannels: String? {
+        guard masterAudioRendition != nil else { return nil }   // no rendition tag, nothing to attribute
+        if audioIsAtmosStreamCopy { return Self.atmosChannelsAttribute }
+        guard let n = audioChannelCount, n > 0 else { return nil }
+        return String(n)
+    }
+
+    /// The CHANNELS value a stream-copied E-AC-3 JOC rendition is advertised with. The object count
+    /// should strictly be `complexity_index_type_a` from the `EC3SpecificBox`; 16 is what Dolby's
+    /// DD+ Online Delivery Kit and Apple's published Atmos masters carry, and it is what the engine
+    /// can state without that index. docs/formats.md quotes this string, and
+    /// `DocumentedConstantsTests` holds the two together.
+    static let atmosChannelsAttribute = "16/JOC"
 
     // MARK: - Native subtitle renditions (#15)
 
@@ -2559,7 +4444,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             // AVFoundation's legible options, so real sessions should always pass infos).
             if i < nativeSubRenditionInfos.count {
                 let info = nativeSubRenditionInfos[i]
-                return (ordinal: i, language: info.language, name: info.name, isForced: info.isForced)
+                return (ordinal: i, language: info.masterLanguage ?? info.language, name: info.name, isForced: info.isForced)
             }
             let lang = i < nativeSubLanguages.count ? nativeSubLanguages[i] : nil
             let name = lang.flatMap { Locale.current.localizedString(forIdentifier: $0) } ?? "Subtitle \(i + 1)"
@@ -2567,21 +4452,48 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         }
     }
 
+    var nativeSubtitleHearingImpairedOrdinals: Set<Int> {
+        Set(nativeSubRenditionInfos.indices.filter { nativeSubRenditionInfos[$0].isHearingImpaired })
+    }
+
     /// WebVTT for one subtitle segment: the cues overlapping video segment `segmentIndex`'s [start, end) on
     /// the AVPlayer timeline. `segments[i].startSeconds` is the absolute output-axis start (correct for both
     /// VOD and the live sliding window, where a cumulative EXTINF sum from firstVisible would not be), so the
     /// window is read straight off the segment plan rather than recomputed.
+    func nativeSubtitleServesEmptyByDesign(ordinal: Int) -> Bool {
+        ordinal >= 0 && ordinal < nativeSubStores.count && nativeSubStores[ordinal].servesEmptyByDesign
+    }
+
     func nativeSubtitleVTT(ordinal: Int, segmentIndex: Int) -> String? {
         guard ordinal >= 0, ordinal < nativeSubStores.count else { return nil }
         let store = nativeSubStores[ordinal]
+        if store.servesSilently, nativeSubtitleWholeProgram {
+            return WebVTTBuilder.body(cues: [])   // AE#1052: a menu marker, nothing to draw
+        }
         if nativeSubtitleWholeProgram {
             // Sodalite#32: serve the ENTIRE program's cues as one .vtt (the only AVPlayer-reliable sideload
             // shape). AVKit fetches this VOD single-segment file ONCE and never re-fetches it, so it MUST be
             // complete. Wait for the reader's definitive EOF signal (isFinished) rather than a cue-count plateau
             // heuristic, which fired early during dialogue gaps and served a truncated file (device-confirmed).
-            let deadline = Date().addingTimeInterval(30.0)
-            while !store.isFinished, Date() < deadline {
-                usleep(100_000)
+            // AE#984: a load-declared sidecar's store is never waited on. Holding the request held AVPlayer's
+            // media loading with it, so a slow sidecar froze the picture; a 404 is retried every few seconds
+            // while A/V keeps loading, and a failed fill is answered at once. Reader-fed stores keep the wait.
+            switch store.wholeProgramServe {
+            case .retryLater:
+                store.noteRefusedWhilePending()
+                EngineLog.emit("[HLSVideoEngine] AE#984: whole-program subtitle .vtt ord=\(ordinal) requested before "
+                               + "its sidecar is decoded; answering 404 so AVPlayer asks again", category: .hlsServer)
+                return nil
+            case .waitForReader where !store.waitsForFill:
+                noteServedWithoutFill(store: store, ordinal: ordinal)
+            case .waitForReader:
+                let deadline = Date().addingTimeInterval(30.0)
+                while store.wholeProgramServe == .waitForReader, Date() < deadline {
+                    usleep(100_000)
+                }
+                if store.wholeProgramServe == .retryLater { return nil }
+            case .complete, .failedFill:
+                break
             }
             // Sodalite#32: the cues are stored at SOURCE pts; AVPlayer clock = source - shift. Apply the CURRENT
             // engine shift (read now, not the possibly-zero load-time value) so cues land on the video's axis.
@@ -2603,6 +4515,18 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         let start = segments[segmentIndex].startSeconds
         let end = start + segments[segmentIndex].durationSeconds
         stateLock.unlock()
+        // AE#1052: a menu marker. No wait, no cues; AVKit fetches again when the marker becomes the display.
+        if store.servesSilently { return WebVTTBuilder.segment(cues: [], segmentStart: start) }
+        // AE#984: a sidecar that failed has nothing coming, so it is served empty at once. One still
+        // decoding keeps the bounded wait below rather than the whole-program 404: a 404 on a selected
+        // rendition before `readyToPlay` fails the item after ~30 s (measured on the bypass), and the
+        // windowed shape is unmeasured. The select waits for the decode, so this is only reached when
+        // something else selected the rendition.
+        if store.wholeProgramServe == .failedFill {
+            return WebVTTBuilder.segment(cues: [], segmentStart: start)
+        }
+        // Its decode goes next, though: the request means the rendition is selected.
+        if store.wholeProgramServe == .retryLater { store.noteRefusedWhilePending() }
         // Sodalite#32: bounded, distance-aware readiness wait replacing the 25 s wait-for-isFinished. AVKit
         // caches an empty-served window forever, so waiting is worth it; but blocking every fetch on a store
         // that never finishes serialized the loopback connection AVPlayer also uses for video (device:
@@ -2610,7 +4534,9 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         // cover THIS window (read head within the horizon, or still warming up), and only briefly.
         let horizonSeconds = 30.0
         let deadline = Date().addingTimeInterval(3.0)
-        while !store.isFinished,
+        let waits = store.waitsForFill
+        if !waits { noteServedWithoutFill(store: store, ordinal: ordinal) }
+        while waits, !store.isFinished,
               store.readMaxCueEnd() < end,
               end <= store.readMaxCueEnd() + horizonSeconds || store.readMaxCueEnd() <= 0,
               Date() < deadline {
@@ -2623,6 +4549,14 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         return WebVTTBuilder.segment(cues: cues, segmentStart: start)
     }
 
+    /// AE#1052: once per store, the reason its segments come back at once and empty.
+    private func noteServedWithoutFill(store: NativeSubtitleCueStore, ordinal: Int) {
+        guard store.noteServedWithoutFill() else { return }
+        EngineLog.emit("[HLSVideoEngine] AE#1052 subtitle rendition ord=\(ordinal) is a bitmap track no OCR "
+                       + "worker fills; its segments are served at once, without the readiness wait",
+                       category: .hlsServer)
+    }
+
     /// Sodalite#32 Phase 2: see `stripASSMarkupInVTT`.
     private func stripMarkupIfNeeded(
         _ cues: [(start: Double, end: Double, text: String)]
@@ -2632,5 +4566,32 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             guard let plain = SubtitleRectText.plainText(fromASSEventLine: c.text) else { return nil }
             return (c.start, c.end, plain)
         }
+    }
+}
+
+/// The first-serve gate's condition. A connect-backlog hold waits between two looks through
+/// `waitForLook(seconds:from:)`, which records the budget it is asked for, so the hold's pacing is seen
+/// at the wait itself rather than computed beside it.
+final class FirstServeCondition: NSCondition, @unchecked Sendable {
+    /// Its own lock, so a reader never needs the condition: a gate that spun instead of waiting would
+    /// keep that from everyone else.
+    private let recordLock = NSLock()
+    private var lookCount = 0
+    private var shortestLook: TimeInterval?
+
+    /// Waits `budget` seconds from `now` at most, for one look of a hold. Call with the condition held.
+    func waitForLook(seconds budget: TimeInterval, from now: Date) -> Bool {
+        recordLock.lock()
+        lookCount += 1
+        shortestLook = min(shortestLook ?? budget, budget)
+        recordLock.unlock()
+        return wait(until: now.addingTimeInterval(budget))
+    }
+
+    /// How many look waits were asked for, and the shortest budget among them.
+    var lookWaits: (count: Int, shortestSeconds: TimeInterval?) {
+        recordLock.lock()
+        defer { recordLock.unlock() }
+        return (lookCount, shortestLook)
     }
 }

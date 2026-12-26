@@ -13,6 +13,18 @@ import AetherLibavutil
 /// The writer never decodes and never encodes. Packets arrive already demuxed, from a tap that sits
 /// before the audio bridge, so the file keeps the source's own video and audio codecs even while
 /// playback is listening to a bridged FLAC rendition.
+/// What a recording from the past replays (AE#1257). It is a cursor over the lookback ring, plus how to get
+/// the packets the ring took in meanwhile.
+///
+/// `chase(after, caughtUp)` answers a cursor over everything appended after sequence `after`, or
+/// calls `caughtUp` and answers nil when there is nothing newer. The tap runs both under its own lock,
+/// so the packet after the last replayed one is always either in the next cursor or handed to the
+/// writer live once `caughtUp` has run. Without `chase`, live packets queue behind the replay.
+struct RecordingReplay: @unchecked Sendable {
+    let cursor: RecordingLookbackCursor
+    var chase: (@Sendable (_ after: UInt64, _ caughtUp: () -> Void) -> RecordingLookbackCursor?)?
+}
+
 final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
 
     /// source stream index -> output stream index plus the two time bases the rescale needs.
@@ -32,18 +44,77 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
     private var videoSourceStreamIndex: Int32?
     private var reportedFailure = false
     private var teardownScheduled = false
+    /// The failure a scheduled teardown is ending the recording with, kept so whoever else ends the
+    /// recording meanwhile (a stop, a zap) can report it instead of calling the file cleanly ended.
+    private var pendingFailure: RecordingFailure?
+    /// Entered when a teardown is scheduled, left when it has run: `finish(reason:)` joins it.
+    private let teardownGroup = DispatchGroup()
 
     private var queue: LiveRecordingQueue!
+
+    /// SUB-202: the mpegts muxer is not AVFMT_TS_NONSTRICT, so a packet whose dts does not rise
+    /// past the stream's last one returns EINVAL. Touched only by `write`, which runs on the drain
+    /// queue, so it needs no lock.
+    private var lastOutDts: [Int32: Int64] = [:]
+    private var repairedDtsCount = 0
+    private var droppedPacketCount = 0
+    private var consecutiveRejections = 0
+    /// A run of rejected packets this long is a broken muxer, not a bad timestamp.
+    private static let maxConsecutiveRejections = 64
+
+    /// AE#1257: set by `finish`, read by the replay between packets, so a stop does not wait for a
+    /// long lookback to be copied first.
+    private var stopReplay = false
+    /// A stop cut the replay short, so the live packets queued behind it would follow a hole. They
+    /// are dropped instead, and the file ends where the replay stopped.
+    private var replayCutShort = false
+    /// The replay is still running (`isReplaying`).
+    private var replayRunning = false
+    /// Live packets are dropped at `accept` because the replay takes them from the ring. Queued
+    /// instead, a long replay filled the bounded queue and ended the recording (review finding 1).
+    private var liveComesFromRing = false
+    private var loggedReplayHole = false
+    /// The last ring sequence number the replay wrote before it caught up. A live packet at or below
+    /// it is already in the file. Without this, a packet appended before the catch-up but handed to
+    /// `accept` after it was written twice (code review).
+    private var caughtUpAfterSeq: UInt64?
+    private var _lookbackSpanSeconds: Double = 0
+    private var replayFirstVideoPts: Int64?
+    private var replayLastVideoEnd: Int64?
 
     private let url: URL
     private let onFailure: @Sendable (RecordingFailure) -> Void
 
     var bytesWritten: Int64 { ctxLock.lock(); defer { ctxLock.unlock() }; return _bytesWritten }
+    var isClosed: Bool { ctxLock.lock(); defer { ctxLock.unlock() }; return closed }
+
+    #if DEBUG
+    /// Test-only: runs on the drain queue before each write, so a test can hold the drain and make a
+    /// teardown take as long as a slow disk would.
+    nonisolated(unsafe) var beforeWriteForTesting: (@Sendable () -> Void)?
+    #endif
     var droppedBytes: Int64 { queue.droppedBytes }
+
+    /// True while the writer still takes its packets from the lookback rather than from the tap.
+    /// The media the lookback replay covers, measured when it was pinned. Counted once in the
+    /// recording's progress, never again for the live packets the replay catches up on.
+    var lookbackSpanSeconds: Double { ctxLock.lock(); defer { ctxLock.unlock() }; return _lookbackSpanSeconds }
+
+    var isReplaying: Bool { ctxLock.lock(); defer { ctxLock.unlock() }; return replayRunning }
+
+    /// The video span the lookback replay has written so far, in seconds (AE#1257).
+    var replayedMediaSeconds: Double {
+        ctxLock.lock()
+        defer { ctxLock.unlock() }
+        guard let first = replayFirstVideoPts, let end = replayLastVideoEnd,
+              let video = videoSourceStreamIndex, let tb = mapping[video]?.inTb, tb.den != 0 else { return 0 }
+        return Double(end - first) * Double(tb.num) / Double(tb.den)
+    }
 
     init(url: URL,
          streams: [RecordingStreamDescriptor],
          ceilingBytes: Int,
+         replay: RecordingReplay? = nil,
          onFailure: @escaping @Sendable (RecordingFailure) -> Void) throws {
         self.url = url
         self.onFailure = onFailure
@@ -126,6 +197,26 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
         self.queue = LiveRecordingQueue(ceilingBytes: ceilingBytes) { [weak self] item in
             self?.write(item)
         }
+        if let replay { attachReplay(replay) }
+    }
+
+    /// Starts the lookback replay. Called before the writer is installed as the tap's sink, so it
+    /// runs ahead of every live packet. The cursor opens on a start point, so the file is armed
+    /// from its first packet.
+    func attachReplay(_ replay: RecordingReplay) {
+        ctxLock.lock()
+        sawFirstKeyframe = true
+        replayRunning = true
+        liveComesFromRing = replay.chase != nil
+        _lookbackSpanSeconds = replay.cursor.spanSeconds
+        ctxLock.unlock()
+        queue.runBeforeDrain { [self] in self.runReplay(replay) }
+    }
+
+    /// Closes the file and deletes it, so a recording that could not start leaves nothing behind.
+    func discard() {
+        finish(reason: .stoppedByHost)
+        try? FileManager.default.removeItem(at: url)
     }
 
     // MARK: - LiveRecordingSink (demux thread, must not block)
@@ -134,6 +225,14 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
                 sourceStreamIndex: Int32,
                 pts: Int64, dts: Int64, duration: Int64,
                 isKeyframe: Bool) {
+        accept(packetBytes: packetBytes, sourceStreamIndex: sourceStreamIndex, pts: pts, dts: dts,
+               duration: duration, isKeyframe: isKeyframe, ringSeq: nil)
+    }
+
+    func accept(packetBytes: UnsafeRawBufferPointer,
+                sourceStreamIndex: Int32,
+                pts: Int64, dts: Int64, duration: Int64,
+                isKeyframe: Bool, ringSeq: UInt64?) {
         ctxLock.lock()
         let known = mapping[sourceStreamIndex] != nil
         let isClosed = closed
@@ -148,9 +247,11 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
             sawFirstKeyframe = true
         }
         let armed = sawFirstKeyframe
+        var fromRing = liveComesFromRing
+        if let after = caughtUpAfterSeq, let ringSeq, ringSeq <= after { fromRing = true }
         ctxLock.unlock()
 
-        guard known, !isClosed, armed, packetBytes.count > 0 else { return }
+        guard known, !isClosed, armed, !fromRing, packetBytes.count > 0 else { return }
 
         let item = LiveRecordingQueue.QueuedPacket(
             bytes: Data(packetBytes),
@@ -170,12 +271,15 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
     // MARK: - Writer queue
 
     private func write(_ item: LiveRecordingQueue.QueuedPacket) {
+        #if DEBUG
+        beforeWriteForTesting?()
+        #endif
         ctxLock.lock()
         // Deliberately NOT gated on `closed`. `finish` stops ACCEPTING first and drains second, so
         // gating the write here would discard everything still queued at the moment of a stop, up
         // to the full ceiling. The context staying alive until after the drain is what makes the
         // tail of a recording survive.
-        guard let context = ctx, let map = mapping[item.sourceStreamIndex] else {
+        guard let context = ctx, let map = mapping[item.sourceStreamIndex], !replayCutShort else {
             ctxLock.unlock()
             return
         }
@@ -200,8 +304,21 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
         pkt.pointee.duration = item.duration
         if item.isKeyframe { pkt.pointee.flags |= AV_PKT_FLAG_KEY }
         av_packet_rescale_ts(pkt, map.inTb, map.outTb)
+        repairNonMonotonicDts(pkt, outStream: map.out)
 
         let rc = av_interleaved_write_frame(context, pkt)
+        if rc == -EINVAL, consecutiveRejections < Self.maxConsecutiveRejections {
+            // The muxer refused this one packet and is not corrupted by it. Losing a frame beats
+            // ending a multi-hour recording.
+            consecutiveRejections += 1
+            droppedPacketCount += 1
+            if droppedPacketCount == 1 {
+                EngineLog.emit("[Recording] muxer rejected a packet (EINVAL), dropped; the recording "
+                               + "continues (logged once, url=\(url.lastPathComponent))",
+                               category: .session)
+            }
+            return
+        }
         if rc < 0 {
             let failure: RecordingFailure = rc == -ENOSPC
                 ? .diskFull(bytesWritten: bytesWritten)
@@ -211,15 +328,101 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
             scheduleTeardown(failure: failure)
             return
         }
+        consecutiveRejections = 0
         ctxLock.lock()
         _bytesWritten += Int64(item.bytes.count)
         ctxLock.unlock()
     }
 
+    /// AE#1257: copies the lookback cursor through the same write path the live packets take.
+    /// With a chase it keeps asking the tap for what the ring took in meanwhile, until the tap says
+    /// it has caught up and hands the packets after that to `accept`.
+    private func runReplay(_ replay: RecordingReplay) {
+        defer {
+            ctxLock.lock()
+            replayRunning = false
+            ctxLock.unlock()
+        }
+        var cursor = replay.cursor
+        var last: UInt64?
+        while true {
+            let finished = drain(cursor)
+            last = cursor.lastSeq ?? last
+            cursor.release()
+            guard finished, let chase = replay.chase, let after = last else { return }
+            guard let next = chase(after, { [self] in
+                ctxLock.lock()
+                liveComesFromRing = false
+                caughtUpAfterSeq = after
+                ctxLock.unlock()
+            }) else { return }
+            if let first = next.firstSeq, first != after &+ 1, !loggedReplayHole {
+                loggedReplayHole = true
+                EngineLog.emit("[Recording] the lookback lost \(first &- after &- 1) packets while the replay "
+                               + "caught up (a seam or a stalled disk); the file has a gap there "
+                               + "(url=\(url.lastPathComponent))", category: .session)
+            }
+            cursor = next
+        }
+    }
+
+    /// Writes one cursor. False when a stop cut it short.
+    private func drain(_ cursor: RecordingLookbackCursor) -> Bool {
+        while true {
+            ctxLock.lock()
+            let stop = stopReplay
+            ctxLock.unlock()
+            guard let packet = cursor.next() else { return true }
+            if stop {
+                ctxLock.lock()
+                replayCutShort = true
+                ctxLock.unlock()
+                return false
+            }
+            write(packet)
+            guard packet.sourceStreamIndex == videoSourceStreamIndex, packet.pts != Int64.min else { continue }
+            ctxLock.lock()
+            if replayFirstVideoPts == nil { replayFirstVideoPts = packet.pts }
+            replayLastVideoEnd = max(replayLastVideoEnd ?? Int64.min, packet.pts + max(0, packet.duration))
+            ctxLock.unlock()
+        }
+    }
+
+    /// Lifts a dts that does not rise past the stream's previous one to `previous + 1`, and keeps
+    /// pts at or above dts. The first repair is logged, the rest are counted.
+    private func repairNonMonotonicDts(_ pkt: UnsafeMutablePointer<AVPacket>, outStream: Int32) {
+        let dts = pkt.pointee.dts
+        guard dts != Int64.min else { return }
+        if let last = lastOutDts[outStream], dts <= last {
+            pkt.pointee.dts = last + 1
+            if pkt.pointee.pts != Int64.min, pkt.pointee.pts < pkt.pointee.dts {
+                pkt.pointee.pts = pkt.pointee.dts
+            }
+            repairedDtsCount += 1
+            if repairedDtsCount == 1 {
+                EngineLog.emit("[Recording] non-increasing dts on output stream \(outStream) "
+                               + "(\(dts) after \(last)), repaired; later ones are not logged "
+                               + "(url=\(url.lastPathComponent))",
+                               category: .session)
+            }
+        }
+        lastOutDts[outStream] = pkt.pointee.dts
+    }
+
     // MARK: - Teardown
 
-    func finish(reason: RecordingEndReason) {
+    /// Closes the recording and returns the failure it ended with, if any (audit FEA-105). A stop that
+    /// lands while a scheduled teardown is already draining used to see `closed`, return at once, and let
+    /// the caller publish `.ended` for a file that was still being written; it now joins that teardown
+    /// and hands back the failure the teardown recorded, which its own report can no longer deliver
+    /// because the recording has been released by then.
+    @discardableResult
+    func finish(reason: RecordingEndReason) -> RecordingFailure? {
         finish(reason: reason, failure: nil)
+        teardownGroup.wait()
+        ctxLock.lock()
+        defer { ctxLock.unlock() }
+        return pendingFailure
     }
 
     /// Tears the writer down from somewhere that must not block: the demux thread (a refused
@@ -228,10 +431,14 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
         ctxLock.lock()
         guard !closed, !teardownScheduled else { ctxLock.unlock(); return }
         teardownScheduled = true
+        pendingFailure = failure
+        teardownGroup.enter()
         ctxLock.unlock()
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.finish(reason: .stoppedByHost, failure: failure)
+        // Strong self: the group is entered, and a group released while entered is a libdispatch trap.
+        DispatchQueue.global(qos: .utility).async {
+            self.finish(reason: .stoppedByHost, failure: failure)
+            self.teardownGroup.leave()
         }
     }
 
@@ -239,6 +446,7 @@ final class LiveRecordingWriter: LiveRecordingSink, @unchecked Sendable {
         ctxLock.lock()
         guard !closed else { ctxLock.unlock(); return }
         closed = true
+        stopReplay = true
         ctxLock.unlock()
 
         queue.finish()

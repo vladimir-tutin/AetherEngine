@@ -1,5 +1,25 @@
 import Foundation
 
+struct SoftwarePacketCacheTimingRecord: Sendable {
+    let pts: Int64
+    let duration: Int64
+    let key: Bool
+    let cursor: SoftwarePacketDiskFIFO.Cursor
+}
+struct SoftwarePacketCacheTimingBatch: Sendable {
+    let invalid: Bool
+    let records: [SoftwarePacketCacheTimingRecord]
+    var oldestUsableChunk: UInt64? = nil
+    var calibrationPressure = false
+}
+/// Foundation-only seam keeps the existing standalone cache tests independent of FFmpeg.
+protocol SoftwarePacketCacheTimingSource: AnyObject, Sendable {
+    func append(_ packet: SoftwareStoredPacket, cursor: SoftwarePacketDiskFIFO.Cursor, epoch: UInt64)
+    func drain(epoch: UInt64) -> SoftwarePacketCacheTimingBatch
+    func seconds(position: Int64, epoch: UInt64) -> Double?
+    func evict(before chunk: UInt64, epoch: UInt64)
+}
+
 /// Compressed VOD packet prefetch, independent of renderer pacing. The producer owns source reads;
 /// the consumer gets byte-identical packet envelopes from a bounded disk FIFO. No main-thread I/O.
 /// Cached seeks move only the consumer cursor. A source reposition has a separate epoch, so an
@@ -9,11 +29,14 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         let index: Int32
         let numerator: Int32
         let denominator: Int32
+        var audioTiming: SoftwareAudioPacketTiming? = nil
     }
     struct Snapshot: Sendable {
         let packetCount: Int
         let bytes: Int
         let residentBytes: Int
+        /// The published buffer position: bridges audio timestamp jitter (AE#1202), so it is not a
+        /// cached-seek answer. `prepareSeek` keeps the strict coverage.
         let frontier: Double?
         let generation: UInt64
         let seeking: Bool
@@ -22,26 +45,47 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         let cacheSeekHits: UInt64
         let cacheSeekMisses: UInt64
     }
-    enum ReadError: Error { case interrupted, closed, corruptFIFO }
+    enum ReadError: Error {
+        case interrupted, closed, corruptFIFO
+        /// The optional wait expired without consuming a packet; the source is still open.
+        case idle
+    }
 
     private let condition = NSCondition()
     /// Never acquired by a main-thread API. Serializes reset with append/pop, including the
     /// generation check, so an old consumer cannot pop and discard the first NEW-generation packet.
     private let operations = NSLock()
-    private let fifo: SoftwarePacketDiskFIFO
+    private let fifo: any SoftwarePacketStore
     private let readSource: @Sendable (@Sendable () -> Bool) throws -> SoftwareStoredPacket?
     private let beforeConsumerOperation: (@Sendable () -> Void)?
     private let video: Stream
     private let audio: Stream?
     private let byteBudget: Int
     private let forwardSeconds: Double
+    /// Live forwarding keeps only reservoir timing, without seek anchors or retained coverage.
+    private let forwardOnly: Bool
     /// Producer thread only. See `start()` for why this is a class the producer moves itself.
     private var producerQoS: qos_class_t = QOS_CLASS_USER_INITIATED
     /// Mirror of `producerQoS` for the consumer's diagnostics, under `condition`.
     private var reportedProducerQoS: qos_class_t = QOS_CLASS_USER_INITIATED
     /// Consumer threads currently parked in `read()`. Producer-visible, under `condition`.
     private var waitingConsumers = 0
+    /// True while the producer sits in its park wait, under `condition`. A reader on another thread
+    /// only gets the lock while the producer is inside `wait()`, so a true read PROVES the park; a
+    /// counter that stopped moving for a while only suggests it, and a loaded machine breaks that.
+    private var producerParked = false
+    var producerParkedForTesting: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return producerParked
+    }
     private var consumerWaitEvents: UInt64 = 0
+    #if DEBUG
+    /// Captures active waits and completed wakeups under the source condition for idle-loop tests.
+    var consumerWaitStateForTesting: (waiting: Int, completed: UInt64) {
+        condition.lock(); defer { condition.unlock() }
+        return (waitingConsumers, consumerWaitEvents)
+    }
+    #endif
     private var consumerBlockedSeconds: Double = 0
     private var lastStarvationLog: DispatchTime?
     private var generation: UInt64 = 0
@@ -55,6 +99,17 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     private var started = false
     private var ended = false
     private var failure: Error?
+    private enum FailureOrigin: Int {
+        case none = 0, sourceRead = 1024, storage = 2048, envelope = 4096
+    }
+    private var failureOrigin: FailureOrigin = .none
+    // Called under condition. An upstream read failure says nothing about the integrity of
+    // envelopes already committed to the FIFO. Keep those usable; read() still throws the
+    // original failure after they drain, and the producer stays parked until a cold seek.
+    private var retainedPacketsUsableLocked: Bool {
+        failure == nil || failureOrigin == .sourceRead
+    }
+    private var lastCoverageDiagnosticFlags: Int?
     private var count = 0
     private var bytes = 0
     private var residentBytes = 0
@@ -66,7 +121,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     private var storedVideoSeconds: Double?
     private var consumedVideoSeconds: Double?
     private var videoCoverage: SoftwarePacketCoverage
-    private var audioCoverage: SoftwarePacketCoverage
+    private var audioCoverage: SoftwareAudioPacketCoverage
     private var presentationCoverage: SoftwareVideoPacketCoverage?
     private struct Keyframe {
         let seconds: Double
@@ -74,14 +129,45 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     }
     private var keyframes: [Keyframe] = []
     private let maximumKeyframes = 65_536
+    /// AE#1093: where audio can restart, one point every `audioRestartSpacing`. A hit restores the
+    /// FIFO to a single record, and with audio muxed in long blocks (10 s audio fragments against
+    /// 5 s video ones in DASH `SegmentBase`) the audio for a keyframe sits BEFORE that keyframe's
+    /// record, so a restore at the keyframe alone played on silent until the next audio block.
+    private var audioRestartPoints: [Keyframe] = []
+    private static let audioRestartSpacing = 0.25
+    /// Decoder warm-up in front of the target (AAC overlap, Opus wants 80 ms).
+    private static let audioRestartLeadSeconds = 0.2
+    /// A point further back than this is not used: replaying that much audio is a seek's worth of
+    /// work, and the source seek is the honest answer.
+    private static let audioRestartMaximumLeadSeconds = 5.0
+    /// Video records between an audio restart point and the video anchor, which the consumer drops
+    /// so the decoder does not run a GOP it would only throw away. Belongs to one seek generation.
+    private var pendingVideoSkip: (generation: UInt64, records: Int)?
+    private var residency = SoftwarePacketResidency()
+    private var timingResidency = SoftwarePacketResidency()
+    private let cacheTiming: (any SoftwarePacketCacheTimingSource)?
+    private var cacheTimingInvalid = false
+    /// AV1 through dav1d (`SWKeyframeSnap`): a hit restores to the last retained keyframe at or before
+    /// the target, not to the one before it. An AV1 keyframe opens on its own (no leading pictures, and
+    /// a forward key frame is flagged only when it refreshes every reference, #931), so the earlier
+    /// keyframe only made dav1d decode a whole GOP more: on an Apple TV 4K (A15) a hit onto a
+    /// keyframe of 4K AV1 held the clock 1.8 to 2.5 s, and 0.13 to 0.18 s restored to that keyframe.
+    private let anchorsOnLastKeyframe: Bool
+    private var calibrationPressure = false
 
     /// Construct only off-main: creating the FIFO touches the temporary volume.
     init(video: Stream, audio: Stream?, byteBudget: Int, forwardSeconds: Double,
-         initialSourceClock: Double, fifo: SoftwarePacketDiskFIFO,
+         initialSourceClock: Double, fifo: any SoftwarePacketStore,
          videoReorderDepth: Int? = nil,
+         cacheTiming: (any SoftwarePacketCacheTimingSource)? = nil,
          coverageRangeCap: Int = 4096,
+         anchorsOnLastKeyframe: Bool = false,
+         forwardOnly: Bool = false,
          beforeConsumerOperation: (@Sendable () -> Void)? = nil,
          readSource: @escaping @Sendable (@Sendable () -> Bool) throws -> SoftwareStoredPacket?) {
+        self.cacheTiming = forwardOnly ? nil : cacheTiming
+        self.forwardOnly = forwardOnly
+        self.anchorsOnLastKeyframe = anchorsOnLastKeyframe
         self.video = video
         self.audio = audio
         self.byteBudget = max(1, byteBudget)
@@ -89,8 +175,10 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         self.sourceClock = initialSourceClock
         self.fifo = fifo
         self.videoCoverage = SoftwarePacketCoverage(maximumRangeCount: coverageRangeCap)
-        self.audioCoverage = SoftwarePacketCoverage(maximumRangeCount: coverageRangeCap)
-        self.presentationCoverage = videoReorderDepth.map {
+        self.audioCoverage = SoftwareAudioPacketCoverage(
+            timeBaseNumerator: audio?.numerator ?? 1, timeBaseDenominator: audio?.denominator ?? 1,
+            timing: audio?.audioTiming, maximumRangeCount: coverageRangeCap)
+        self.presentationCoverage = (forwardOnly ? nil : videoReorderDepth).map {
             SoftwareVideoPacketCoverage(timeBaseNumerator: video.numerator,
                 timeBaseDenominator: video.denominator, reorderDepth: $0,
                 maximumRangeCount: coverageRangeCap)
@@ -117,13 +205,91 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         thread.start()
     }
 
+    /// Packets stored and not read yet. The live loop asks this on its hot path (AE#1121), where a full
+    /// `snapshot` would also drain cache timing and walk the coverage maps under the producer's lock.
+    var queuedPacketCount: Int {
+        condition.lock(); defer { condition.unlock() }
+        return count
+    }
+
     var snapshot: Snapshot {
         condition.lock(); defer { condition.unlock() }
+        applyCacheTimingLocked()
         return Snapshot(packetCount: count, bytes: bytes, residentBytes: residentBytes,
-                        frontier: sourceRepositioning || closed ? nil : frontierLocked(),
+                        frontier: sourceRepositioning || closed ? nil : frontierLocked(bridgesAudioJitter: true),
                         generation: generation, seeking: seeking, sourceEnded: ended,
                         sourceEpoch: sourceEpoch, cacheSeekHits: cacheSeekHits,
                         cacheSeekMisses: cacheSeekMisses)
+    }
+
+    /// The retained video keyframes in source seconds, from the packets' own keyframe flags: where a
+    /// cached seek can start (`SWKeyframeSnap`). Copied under the short state lock, like `snapshot`.
+    var retainedKeyframeSeconds: [Double] {
+        condition.lock(); defer { condition.unlock() }
+        return keyframes.map(\.seconds)
+    }
+
+    /// Called only by a background sampler. Copy bounded metadata under the short state lock;
+    /// timestamp conversion/intersection and keyframe selection happen after releasing it. No I/O
+    /// beyond a purgeable-state query per history chunk on the memory store.
+    var residentRanges: [ClosedRange<Double>] {
+        // A purged history chunk is gone before any restore notices. Never wait for the store:
+        // a busy one is checked on the next sample.
+        if operations.try() {
+            if fifo.evictPurgedHistory() {
+                let state = fifo.snapshot
+                condition.lock()
+                if !closed { copyDiskStateLocked(state) }
+                condition.unlock()
+            }
+            operations.unlock()
+        }
+        condition.lock()
+        applyCacheTimingLocked()
+        // Fixed numeric state only, emitted on edges by this background sampler. No URLs,
+        // error descriptions or packet content. Bits: closed/reposition/reset/failure,
+        // nonretaining/invalid-video/EOF/empty-audio/no-keyframe/unknown-floor,
+        // source-failure/storage-failure/envelope-failure/empty-video.
+        var flags = failureOrigin.rawValue
+        if closed { flags |= 1 }
+        if sourceRepositioning { flags |= 2 }
+        if resetPending { flags |= 4 }
+        if failure != nil { flags |= 8 }
+        if !fifo.retainsConsumedPackets { flags |= 16 }
+        if presentationCoverage?.isInvalidated == true || cacheTimingInvalid { flags |= 32 }
+        if ended { flags |= 64 }
+        if audio != nil && audioCoverage.rangeCount == 0 { flags |= 128 }
+        if keyframes.isEmpty { flags |= 256 }
+        if residency.videoFloor == .infinity || residency.audioFloor == .infinity { flags |= 512 }
+        if (presentationCoverage?.rangeCount ?? videoCoverage.rangeCount) == 0 { flags |= 8192 }
+        let changed = lastCoverageDiagnosticFlags != flags
+        lastCoverageDiagnosticFlags = flags
+        defer {
+            if changed { EngineLog.emit("[SWCacheCoverage] flags=\(flags)", category: .swPlayback) }
+        }
+        guard !closed, !sourceRepositioning, !resetPending, retainedPacketsUsableLocked,
+              fifo.retainsConsumedPackets, !cacheTimingInvalid else { condition.unlock(); return [] }
+        let videoCoverage = self.videoCoverage
+        let presentationCoverage = self.presentationCoverage
+        let audioCoverage = self.audioCoverage
+        let keyframes = self.keyframes
+        let videoFloor = cacheTiming == nil ? residency.videoFloor : timingResidency.videoFloor
+        let audioFloor = residency.audioFloor
+        condition.unlock()
+        let videoRanges = presentationCoverage?.rangesSeconds ?? videoCoverage.rangesSeconds(
+            timeBaseNumerator: video.numerator, timeBaseDenominator: video.denominator)
+        let ranges: [ClosedRange<Double>]
+        if let audio {
+            ranges = SoftwarePacketCoverage.intersection(videoRanges, audioCoverage.rangesSeconds(
+                timeBaseNumerator: audio.numerator, timeBaseDenominator: audio.denominator))
+        } else { ranges = videoRanges }
+        guard let keyframe = keyframes.lazy.map(\.seconds)
+            .filter({ $0 >= videoFloor }).min() else { return [] }
+        let floor = max(keyframe, audio == nil ? -.infinity : audioFloor)
+        return ranges.compactMap { range in
+            let start = max(range.lowerBound, floor)
+            return start < range.upperBound ? start...range.upperBound : nil
+        }
     }
 
     /// Main-thread safe: metadata only. Decode/render backpressure still belongs to the old loop.
@@ -135,20 +301,6 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         // cap; retained keyframe cursors, not a guessed timestamp floor, decide cache eligibility.
         condition.broadcast()
         condition.unlock()
-    }
-
-    /// Legacy explicit cold seek. Production first uses beginSeek(to:) + prepareSeek off-main.
-    @discardableResult
-    func beginSeek() -> UInt64 {
-        condition.lock(); defer { condition.unlock() }
-        generation &+= 1
-        sourceEpoch &+= 1
-        sourceRepositioning = true
-        seeking = true
-        resetPending = true
-        clearSourceMetadataLocked()
-        condition.broadcast()
-        return generation
     }
 
     /// Main-thread safe: freeze only the decoder/consumer, not the source reader or retained data.
@@ -170,22 +322,49 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         guard token == generation, seeking, !closed else {
             condition.unlock(); throw ReadError.interrupted
         }
-        let hasCoverage = !sourceRepositioning && !resetPending && failure == nil
+        applyCacheTimingLocked()
+        let hasCoverage = !sourceRepositioning && !resetPending && retainedPacketsUsableLocked
             && seconds.isFinite && (frontierLocked(at: seconds).map { $0 > seconds } ?? false)
         let candidates = hasCoverage ? keyframes.filter { $0.seconds <= seconds }
             .sorted { $0.seconds < $1.seconds } : []
-        // A previous recovery/key picture supplies open-GOP/audio preroll when still retained.
-        let anchor = candidates.isEmpty ? nil : candidates[max(0, candidates.count - 2)]
+        // A previous recovery/key picture supplies open-GOP/audio preroll when still retained, except
+        // where a keyframe needs none (`anchorsOnLastKeyframe`).
+        let anchor = candidates.isEmpty ? nil
+            : candidates[max(0, candidates.count - (anchorsOnLastKeyframe ? 1 : 2))]
+        // Time coverage says the audio is retained, not that a restore at the video anchor reaches
+        // it. Restore to whichever record comes first; without a usable audio point, decline.
+        var restore = anchor?.cursor
+        var videoRecordsToSkip = 0
+        var audioLine: String?
+        if let anchor, audio != nil {
+            if let point = audioRestartPointLocked(for: seconds) {
+                if point.cursor.recordIndex < anchor.cursor.recordIndex {
+                    restore = point.cursor
+                    videoRecordsToSkip = anchor.cursor.recordIndex - point.cursor.recordIndex
+                    audioLine = "[SWCache] seek audio restart target_s=\(String(format: "%.3f", seconds)) "
+                        + "audio_s=\(String(format: "%.3f", point.seconds)) "
+                        + "keyframe_s=\(String(format: "%.3f", anchor.seconds)) "
+                        + "skipped_records=\(videoRecordsToSkip)"
+                }
+            } else {
+                restore = nil
+                audioLine = "[SWCache] seek declined target_s=\(String(format: "%.3f", seconds)) "
+                    + "reason=no_audio_restart_point"
+            }
+        }
+        pendingVideoSkip = nil
         condition.unlock()
+        if let audioLine { EngineLog.emit(audioLine, category: .swPlayback) }
 
-        if let anchor {
+        if let restore {
             do {
-                try fifo.restore(to: anchor.cursor)
+                try fifo.restore(to: restore)
                 let state = fifo.snapshot
                 condition.lock(); defer { condition.unlock() }
                 guard token == generation, !closed else { throw ReadError.interrupted }
                 copyDiskStateLocked(state)
                 sourceClock = seconds
+                pendingVideoSkip = videoRecordsToSkip > 0 ? (token, videoRecordsToSkip) : nil
                 // The cursor moved, so the reservoir is measured from the target again. Left at
                 // the old high-water mark, a backward hit would read as a full reservoir and a
                 // forward one as an empty one.
@@ -195,8 +374,6 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
                 return true
             } catch SoftwarePacketDiskFIFO.Failure.invalidCursor {
                 // An expired bookmark is a cache miss, never a playback/disk failure.
-            } catch SoftwarePacketDiskFIFO.Failure.retentionDisabled {
-                // Keeps callers using the legacy destructive FIFO safe during migration.
             }
         }
 
@@ -230,10 +407,12 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     /// does not hold yet, and the frame before it is the wrong answer. The consumer cursor is not
     /// touched, so playback reads on from where it stood.
     func stillRun(atSeconds seconds: Double, maxPackets: Int, maxSpanSeconds: Double,
-                  reorderTail: Int) -> [SoftwareStoredPacket]? {
-        guard seconds.isFinite, maxPackets > 0 else { return nil }
+                  reorderTail: Int, isCancelled: (() -> Bool)? = nil) -> [SoftwareStoredPacket]? {
+        guard seconds.isFinite, maxPackets > 0, isCancelled?() != true else { return nil }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(750))
         condition.lock()
-        let eligible = !closed && !sourceRepositioning && !resetPending && failure == nil
+        applyCacheTimingLocked()
+        let eligible = !closed && !sourceRepositioning && !resetPending && retainedPacketsUsableLocked
             && (frontierLocked(at: seconds).map { $0 > seconds } ?? false)
         let anchor = eligible
             ? keyframes.filter { $0.seconds <= seconds }.max { $0.seconds < $1.seconds } : nil
@@ -246,6 +425,9 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         var overflow = false
         do {
             try fifo.readHistory(from: anchor.cursor) { data in
+                if isCancelled?() == true || (isCancelled != nil && ContinuousClock.now >= deadline) {
+                    overflow = true; return false
+                }
                 let packet = try SoftwareStoredPacket.decode(data)
                 guard packet.streamIndex == video.index else { return true }
                 if run.isEmpty, packet.flags & 1 == 0 { overflow = true; return false }
@@ -264,7 +446,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         } catch {
             return nil
         }
-        guard reached, !overflow else { return nil }
+        guard reached, !overflow, isCancelled?() != true else { return nil }
         return run
     }
 
@@ -292,12 +474,23 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         if needsCleanup { DispatchQueue.global(qos: .utility).async { try? self.fifo.close() } }
     }
 
-    /// Consumer thread only. nil means true EOF; a seek wake is explicitly different from EOF.
-    func read(isCurrent: @Sendable () -> Bool = { true }) throws -> SoftwareStoredPacket? {
+    /// Consumes one packet on the consumer thread; only source EOF returns nil.
+    ///
+    /// - Parameters:
+    ///   - isCurrent: Admission for the host generation that requested this packet.
+    ///   - maximumWait: Optional empty-queue wait in seconds. Zero polls without waiting.
+    /// - Throws: `ReadError.idle` when the wait expires before a packet arrives, without popping
+    ///   the FIFO. Cancellation, seeks, closure and source failures remain distinct from idle.
+    func read(
+        isCurrent: @Sendable () -> Bool = { true },
+        maximumWait: TimeInterval? = nil
+    ) throws -> SoftwareStoredPacket? {
         condition.lock()
         let token = generation
         var waitStart: DispatchTime?
         var starvationLine: String?
+        let deadline = maximumWait.map { Date(timeIntervalSinceNow: max(0, $0)) }
+        var waitExpired = false
         while count == 0, !ended, failure == nil, !closed, !seeking,
               token == generation, isCurrent() {
             if waitStart == nil {
@@ -306,7 +499,14 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
                 // Wake a parked producer so it can see the waiter at its next retune point.
                 condition.broadcast()
             }
-            condition.wait()
+            if let deadline {
+                if !condition.wait(until: deadline) {
+                    waitExpired = true
+                    break
+                }
+            } else {
+                condition.wait()
+            }
         }
         if let waitStart {
             waitingConsumers -= 1
@@ -316,6 +516,14 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
             starvationLine = starvationLineLocked()
         }
         if closed { condition.unlock(); throw ReadError.closed }
+        // Decide idle while holding the state lock. A readiness change after this point cannot
+        // consume a packet: the consumer has not entered a FIFO operation yet.
+        if waitExpired, count == 0, !ended, failure == nil, !seeking,
+           token == generation, isCurrent() {
+            condition.unlock()
+            if let starvationLine { EngineLog.emit(starvationLine, category: .swPlayback) }
+            throw ReadError.idle
+        }
         let hadPackets = count > 0
         condition.unlock()
         if let starvationLine { EngineLog.emit(starvationLine, category: .swPlayback) }
@@ -332,29 +540,81 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         }
         if count == 0 {
             let error = failure
+            // Only the source's own end ends the stream. The wait above also stops for a reader
+            // that is not current, and a seek can make it current again while this read waits for
+            // `operations`, which a cache miss holds to empty the store: that store is about to
+            // refill from the new position, and reading it as the end stopped playback at the
+            // landing (a DVD seek past the first cell, whose time-map seek settles at once, hit it
+            // in 7 of 8 runs).
+            let sourceEnded = ended
             condition.unlock()
             if let error { throw error }
+            guard sourceEnded else { throw ReadError.interrupted }
             return nil
         }
+        var videoSkip = pendingVideoSkip.flatMap { $0.generation == token ? $0.records : nil } ?? 0
         condition.unlock()
-        guard let data = try fifo.pop() else { throw ReadError.corruptFIFO }
-        let packet = try SoftwareStoredPacket.decode(data)
+        var packet: SoftwareStoredPacket
+        // The video anchor's record lies after every skipped one, so the store cannot run dry here.
+        repeat {
+            guard let popped = try fifo.popRecord(Self.decodeRecord) else { throw ReadError.corruptFIFO }
+            packet = popped
+            guard videoSkip > 0 else { break }
+            videoSkip -= 1
+        } while packet.streamIndex == video.index
         // Equality parks the producer too. Reclaim an eligible consumed chunk at the exact ceiling,
         // otherwise it can remain asleep with unread packets until the queue drains completely.
         try fifo.trimConsumed(toByteBudget: max(0, byteBudget - 1))
         let state = fifo.snapshot
         condition.lock()
         defer { condition.unlock() }
+        if pendingVideoSkip?.generation == token {
+            pendingVideoSkip = videoSkip > 0 ? (token, videoSkip) : nil
+        }
         guard !closed, !seeking, token == generation, isCurrent() else { throw ReadError.interrupted }
         copyDiskStateLocked(state)
-        if packet.streamIndex == video.index, let seconds = videoSeconds(pts: packet.pts) {
-            consumedVideoSeconds = seconds
+        applyCacheTimingLocked()
+        if packet.streamIndex == video.index {
+            if cacheTiming != nil { packet.cacheTimingEpoch = sourceEpoch }
+            if let seconds = cacheTiming?.seconds(position: packet.position, epoch: sourceEpoch)
+                ?? (cacheTiming == nil ? videoSeconds(pts: packet.pts) : nil) {
+                consumedVideoSeconds = seconds
+            } else if cacheTiming != nil, !cacheTimingInvalid {
+                // Old metadata can expire before its retained bytes. The render clock still
+                // bounds elective read-ahead; it never fabricates coverage or a seek anchor.
+                consumedVideoSeconds = sourceClock
+            }
         }
         condition.broadcast()
         return packet
     }
 
-    private func frontierLocked(at seconds: Double? = nil) -> Double? {
+    /// Reads one record lent by the store. With FFmpeg it lands straight in a padded decoder buffer;
+    /// the standalone packet-cache scripts build without FFmpeg and take the plain copy.
+    private static func decodeRecord(_ record: UnsafeRawBufferPointer) throws -> SoftwareStoredPacket {
+        #if canImport(AetherLibavcodec)
+        try SoftwareStoredPacket.decodeForDecoder(record)
+        #else
+        try SoftwareStoredPacket.decode(record)
+        #endif
+    }
+
+    /// The audio point a hit at `seconds` restarts from: the latest one at least the decoder lead
+    /// before the target, else the earliest one around the target (session start, after a gap).
+    private func audioRestartPointLocked(for seconds: Double) -> Keyframe? {
+        let usable = audioRestartPoints.filter {
+            $0.seconds <= seconds + Self.audioRestartSpacing
+                && seconds - $0.seconds <= Self.audioRestartMaximumLeadSeconds
+        }
+        return usable.filter { $0.seconds <= seconds - Self.audioRestartLeadSeconds }
+            .max { $0.seconds < $1.seconds }
+            ?? usable.min { $0.seconds < $1.seconds }
+    }
+
+    /// `bridgesAudioJitter` is for the published buffer position only (AE#1202). A cached seek and
+    /// the producer's park keep the strict answer.
+    private func frontierLocked(at seconds: Double? = nil, bridgesAudioJitter: Bool = false) -> Double? {
+        guard !cacheTimingInvalid else { return nil }
         let clock = seconds ?? sourceClock
         let videoEnd: Double?
         if let presentationCoverage {
@@ -366,7 +626,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         }
         let audioEnd = audio.flatMap { stream in
             audioCoverage.frontierSeconds(containing: clock,
-                timeBaseNumerator: stream.numerator, timeBaseDenominator: stream.denominator)
+                timeBaseNumerator: stream.numerator, timeBaseDenominator: stream.denominator,
+                bridgesTimestampJitter: bridgesAudioJitter)
         }
         return SoftwarePacketCoverage.combinedFrontier(
             video: videoEnd, audio: audioEnd, requiresAudio: audio != nil)
@@ -389,10 +650,20 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
 
     private func clearSourceMetadataLocked() {
         count = 0; bytes = 0; residentBytes = 0
-        ended = false; failure = nil
+        ended = false; failure = nil; failureOrigin = .none
         videoCoverage.reset(); audioCoverage.reset(); presentationCoverage?.reset()
         storedVideoSeconds = nil; consumedVideoSeconds = nil
         keyframes.removeAll(keepingCapacity: true)
+        audioRestartPoints.removeAll(keepingCapacity: true)
+        pendingVideoSkip = nil
+        residency = SoftwarePacketResidency()
+        timingResidency = SoftwarePacketResidency(); cacheTimingInvalid = false; calibrationPressure = false
+    }
+
+    private func audioSeconds(pts: Int64) -> Double? {
+        guard let audio, pts != Int64.min, audio.numerator > 0, audio.denominator > 0 else { return nil }
+        let seconds = Double(pts) * Double(audio.numerator) / Double(audio.denominator)
+        return seconds.isFinite ? seconds : nil
     }
 
     /// Presentation seconds of a stored packet, or nil when this stream cannot express them.
@@ -408,7 +679,14 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         residentBytes = state.residentByteCount
         if let floor = state.oldestRetainedChunkID {
             keyframes.removeAll { $0.cursor.chunkID < floor }
-        } else { keyframes.removeAll(keepingCapacity: true) }
+            audioRestartPoints.removeAll { $0.cursor.chunkID < floor }
+            residency.evict(before: floor)
+            timingResidency.evict(before: floor)
+            cacheTiming?.evict(before: floor, epoch: sourceEpoch)
+        } else {
+            keyframes.removeAll(keepingCapacity: true)
+            audioRestartPoints.removeAll(keepingCapacity: true)
+        }
     }
 
     private func produce() {
@@ -420,8 +698,10 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         while true {
             condition.lock()
             while !closed && !resetPending && (sourceRepositioning || ended || failure != nil || shouldParkLocked()) {
+                producerParked = true
                 condition.wait()
             }
+            producerParked = false
             if closed { condition.unlock(); return }
             let token = sourceEpoch
             let reset = resetPending
@@ -441,7 +721,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
                     if token == sourceEpoch { resetPending = false }
                     condition.broadcast()
                     condition.unlock()
-                } catch { recordFailure(error, token: token) }
+                } catch { recordFailure(error, token: token, origin: .storage) }
                 operations.unlock()
                 continue
             }
@@ -453,6 +733,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     }
 
     private func producePacket(token: UInt64) {
+        var failureOrigin: FailureOrigin = .sourceRead
         do {
             let packet = try readSource { [self] in
                 condition.lock(); defer { condition.unlock() }
@@ -468,53 +749,122 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
                 condition.unlock()
                 return
             }
-            let data = try packet.encoded()
+            failureOrigin = .envelope
+            let recordBytes = packet.encodedByteCount
             operations.lock()
             condition.lock()
             let valid = token == sourceEpoch && !closed && !sourceRepositioning
             condition.unlock()
             if valid {
                 do {
-                    let recordReservation = min(byteBudget, data.count)
-                        + min(8, byteBudget - min(byteBudget, data.count))
+                    let recordReservation = min(byteBudget, recordBytes)
+                        + min(8, byteBudget - min(byteBudget, recordBytes))
                     try fifo.trimConsumed(toByteBudget: byteBudget - recordReservation)
-                    let cursor = try fifo.append(data)
+                    let cursor = try fifo.append(encoding: packet)
                     let state = fifo.snapshot
+                    if packet.streamIndex == video.index {
+                        cacheTiming?.append(packet, cursor: cursor, epoch: token)
+                    }
                     condition.lock()
                     if token == sourceEpoch, !closed, !sourceRepositioning {
                         copyDiskStateLocked(state)
-                        if packet.streamIndex == video.index {
-                            if presentationCoverage != nil {
-                                if presentationCoverage?.isFull == true, let tick = playheadTick(video) {
-                                    presentationCoverage?.prune(before: tick)
-                                }
-                                presentationCoverage?.insert(pts: packet.pts)
-                            } else {
-                                if videoCoverage.isFull, let tick = playheadTick(video) {
-                                    videoCoverage.prune(before: tick)
-                                }
-                                videoCoverage.insert(pts: packet.pts, duration: packet.duration)
+                        if forwardOnly {
+                            if packet.streamIndex == video.index, let seconds = videoSeconds(pts: packet.pts) {
+                                storedVideoSeconds = seconds
                             }
-                            if let seconds = videoSeconds(pts: packet.pts) { storedVideoSeconds = seconds }
-                            if packet.flags & 1 != 0, let seconds = videoSeconds(pts: packet.pts) {
-                                keyframes.append(Keyframe(seconds: seconds, cursor: cursor))
-                                if keyframes.count > maximumKeyframes {
-                                    keyframes.removeFirst(min(1024, keyframes.count))
+                        } else {
+                            if (packet.streamIndex == video.index && cacheTiming == nil) || packet.streamIndex == audio?.index {
+                                let stream = packet.streamIndex == video.index ? video : audio!
+                                residency.insert(chunkID: cursor.chunkID, pts: packet.pts,
+                                    duration: packet.duration, numerator: stream.numerator,
+                                    denominator: stream.denominator, isVideo: packet.streamIndex == video.index)
+                            }
+                            if packet.streamIndex == video.index, cacheTiming == nil {
+                                if presentationCoverage != nil {
+                                    if presentationCoverage?.isFull == true, let tick = playheadTick(video) {
+                                        presentationCoverage?.prune(before: tick)
+                                    }
+                                    presentationCoverage?.insert(pts: packet.pts)
+                                } else {
+                                    if videoCoverage.isFull, let tick = playheadTick(video) {
+                                        videoCoverage.prune(before: tick)
+                                    }
+                                    videoCoverage.insert(pts: packet.pts, duration: packet.duration)
+                                }
+                                if let seconds = videoSeconds(pts: packet.pts) { storedVideoSeconds = seconds }
+                                if packet.flags & 1 != 0, let seconds = videoSeconds(pts: packet.pts) {
+                                    keyframes.append(Keyframe(seconds: seconds, cursor: cursor))
+                                    if keyframes.count > maximumKeyframes {
+                                        keyframes.removeFirst(min(1024, keyframes.count))
+                                    }
+                                }
+                            } else if let audio, packet.streamIndex == audio.index {
+                                if audioCoverage.isFull, let tick = playheadTick(audio) {
+                                    audioCoverage.prune(before: tick)
+                                }
+                                audioCoverage.insert(pts: packet.pts, duration: packet.duration, byteCount: packet.bytes.count)
+                                // A key flag is the restart contract: libavformat sets it on every
+                                // packet of an intra-only codec, and TrueHD only on a major sync.
+                                if packet.flags & 1 != 0, let seconds = audioSeconds(pts: packet.pts),
+                                   audioRestartPoints.last.map({ abs(seconds - $0.seconds) >= Self.audioRestartSpacing }) ?? true {
+                                    audioRestartPoints.append(Keyframe(seconds: seconds, cursor: cursor))
+                                    if audioRestartPoints.count > maximumKeyframes {
+                                        audioRestartPoints.removeFirst(min(1024, audioRestartPoints.count))
+                                    }
                                 }
                             }
-                        } else if let audio, packet.streamIndex == audio.index {
-                            if audioCoverage.isFull, let tick = playheadTick(audio) {
-                                audioCoverage.prune(before: tick)
-                            }
-                            audioCoverage.insert(pts: packet.pts, duration: packet.duration)
                         }
                     }
+                    applyCacheTimingLocked()
                     condition.broadcast()
                     condition.unlock()
-                } catch { recordFailure(error, token: token) }
+                } catch { recordFailure(error, token: token, origin: .storage) }
             }
             operations.unlock()
-        } catch { recordFailure(error, token: token) }
+        } catch { recordFailure(error, token: token, origin: failureOrigin) }
+    }
+
+    /// Only bounded metadata work under condition; parser and media I/O have already finished.
+    private func applyCacheTimingLocked() {
+        guard !closed, !sourceRepositioning, !resetPending, let cacheTiming else { return }
+        let batch = cacheTiming.drain(epoch: sourceEpoch)
+        if calibrationPressure != batch.calibrationPressure {
+            calibrationPressure = batch.calibrationPressure
+            condition.broadcast()
+        }
+        if let floor = batch.oldestUsableChunk {
+            keyframes.removeAll { $0.cursor.chunkID < floor }
+            timingResidency.evict(before: floor)
+        }
+        if batch.invalid {
+            cacheTimingInvalid = true
+            keyframes.removeAll(keepingCapacity: true)
+            videoCoverage.reset(); presentationCoverage?.reset()
+            storedVideoSeconds = nil; consumedVideoSeconds = nil
+            return
+        }
+        guard !cacheTimingInvalid else { return }
+        for record in batch.records {
+            timingResidency.insert(chunkID: record.cursor.chunkID, pts: record.pts,
+                duration: record.duration, numerator: video.numerator,
+                denominator: video.denominator, isVideo: true)
+            if presentationCoverage != nil {
+                if presentationCoverage?.isFull == true, let tick = playheadTick(video) {
+                    presentationCoverage?.prune(before: tick)
+                }
+                presentationCoverage?.insert(pts: record.pts)
+            } else {
+                if videoCoverage.isFull, let tick = playheadTick(video) { videoCoverage.prune(before: tick) }
+                videoCoverage.insert(pts: record.pts, duration: record.duration)
+            }
+            if let seconds = videoSeconds(pts: record.pts) {
+                storedVideoSeconds = seconds
+                if record.key {
+                    keyframes.append(Keyframe(seconds: seconds, cursor: record.cursor))
+                    if keyframes.count > maximumKeyframes { keyframes.removeFirst(min(1024, keyframes.count)) }
+                }
+            }
+        }
     }
 
     private func shouldParkLocked() -> Bool {
@@ -522,6 +872,9 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         // cursor rollover, so residency also includes bounded protected chunk slack (not an
         // unbounded batch). Unknown time coverage is never guessed from bitrate.
         guard count > 0 else { return false }
+        // Keep the unqualified GOP available to the decoder even when the source outruns it.
+        // An empty reservoir always reads again: a very long GOP cannot deadlock qualification.
+        if calibrationPressure { return true }
         if residentBytes >= byteBudget { return true }
         // The forward limit is measured on the RESERVOIR, from the packet the consumer last took
         // to the newest one stored, because that is what the producer is actually building and it
@@ -535,10 +888,11 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         return frontierLocked().map { $0 - sourceClock >= forwardSeconds } ?? false
     }
 
-    private func recordFailure(_ error: Error, token: UInt64) {
+    private func recordFailure(_ error: Error, token: UInt64, origin: FailureOrigin) {
         condition.lock(); defer { condition.unlock() }
         guard token == sourceEpoch, !closed else { return }
         failure = error
+        failureOrigin = origin
         resetPending = false
         condition.broadcast()
     }
@@ -546,10 +900,19 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     /// Seconds of video the producer has built ahead of the consumer: from the packet the consumer
     /// last took out of the store to the newest one put into it. nil when no stored timestamp can
     /// express it, which is a reason to stay responsive, never a reason to relax.
+    ///
+    /// AE#1053: these are raw source timestamps, upstream of the live fold, so a PTS seam between the
+    /// two packets reads as a reservoir the producer could never have built. A +347 s spike parked the
+    /// producer until the consumer had eaten everything stored before it, and the audio lead drained
+    /// to 0.3 s on the way. On a forward-only source a distance past any reachable fill is a seam, which
+    /// nothing here can measure. A VOD cache keeps its history, so a cached seek back legitimately leaves
+    /// more stored than the window, and there the old reading stands.
     private func reservoirSecondsLocked() -> Double? {
         guard let stored = storedVideoSeconds else { return nil }
         let seconds = stored - (consumedVideoSeconds ?? sourceClock)
-        return seconds.isFinite ? max(0, seconds) : nil
+        guard seconds.isFinite else { return nil }
+        if forwardOnly, abs(seconds) >= forwardSeconds + LiveTimelineFold.thresholdSeconds { return nil }
+        return max(0, seconds)
     }
 
     /// AE#519: the producer may only drop to the efficiency class while the consumer provably
@@ -624,5 +987,56 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
             + "blocked=\(String(format: "%.2f", consumerBlockedSeconds))s "
             + "reservoir=\(reservoirSecondsLocked().map { String(format: "%.1f", $0) } ?? "n/a")s "
             + "qos=\(QoSClass.name(reportedProducerQoS))"
+    }
+}
+
+/// Constant-size summaries per retained disk chunk, never per packet. The cumulative discarded
+/// high-water marks also cover reordered PTS: clipping at the first packet in the new chunk alone
+/// could otherwise claim an evicted B picture or audio packet still exists. Metadata pressure may
+/// conservatively shorten a displayed range; it never changes disk retention or seek policy.
+struct SoftwarePacketResidency: Sendable {
+    private struct Chunk: Sendable {
+        let id: UInt64
+        var videoEnd = -Double.infinity
+        var audioEnd = -Double.infinity
+    }
+    private var chunks: [Chunk] = []
+    private(set) var videoFloor = -Double.infinity
+    private(set) var audioFloor = -Double.infinity
+    private let maximumChunks: Int
+
+    init(maximumChunks: Int = 4096) { self.maximumChunks = max(1, maximumChunks) }
+
+    mutating func insert(chunkID: UInt64, pts: Int64, duration: Int64,
+                         numerator: Int32, denominator: Int32, isVideo: Bool) {
+        if chunks.last?.id != chunkID {
+            if chunks.count == maximumChunks { discardFirst(1) }
+            chunks.append(Chunk(id: chunkID))
+        }
+        // A successor-duration video with no packet duration still excludes the evicted PTS.
+        let (end, overflow) = pts.addingReportingOverflow(max(1, duration))
+        let seconds: Double
+        if pts == Int64.min || overflow || numerator <= 0 || denominator <= 0
+            || Int64(exactly: Double(end)) != end {
+            seconds = .infinity // unknown discarded timestamps cannot prove later residency
+        } else {
+            seconds = Double(end) * Double(numerator) / Double(denominator)
+        }
+        let index = chunks.count - 1
+        if isVideo { chunks[index].videoEnd = max(chunks[index].videoEnd, seconds) }
+        else { chunks[index].audioEnd = max(chunks[index].audioEnd, seconds) }
+    }
+
+    mutating func evict(before chunkID: UInt64) {
+        discardFirst(chunks.prefix { $0.id < chunkID }.count)
+    }
+
+    private mutating func discardFirst(_ count: Int) {
+        guard count > 0 else { return }
+        for chunk in chunks.prefix(count) {
+            videoFloor = max(videoFloor, chunk.videoEnd)
+            audioFloor = max(audioFloor, chunk.audioEnd)
+        }
+        chunks.removeFirst(count)
     }
 }

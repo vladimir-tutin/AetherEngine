@@ -2,6 +2,9 @@ import Testing
 import Foundation
 @testable import AetherEngine
 
+// AE#958: a refill at a held frontier asks `AVIOReader.rangeCheckBytes` early to check the origin,
+// so the origin below keys on the request the reader actually sends, `firstRange - rangeCheckBytes`.
+
 /// #410, the reader half. The phase axis a host reads for "is my source down" was cleared by two things
 /// that are not deliveries: the ladder's own exit (`.flowing` on the way out, so the reopen window read as
 /// a healthy source) and every serve out of memory (draining read-ahead while the origin refuses every
@@ -9,13 +12,14 @@ import Foundation
 /// place, which is what makes the exit's honest `.exhausted` survive long enough to be read.
 ///
 /// `.serialized`: these tests mutate the process-wide backoff-scale test hook.
-@Suite("Source-stall visibility (#410)", .serialized)
+@Suite("Source-stall visibility (#410)", .serialized, .offCooperativePool)
 struct Issue410SourceStallVisibilityTests {
 
     /// The refusal these tests stage arms the request-rate pacer's wall-clock quiet ladder, which
     /// added 54 s to `bytes handed back out of memory do not clear the stall` and blocked a reader
-    /// thread throughout. The subject here is stall visibility, so the ladder is pinned away.
-    init() { OriginRequestBudget.shared.quietPeriodCapForTesting = 0 }
+    /// thread throughout. The subject here is stall visibility, so the ladder is pinned away, for the
+    /// lifetime of this suite instance (one test) and not for the rest of the process.
+    private let quietCapPin = OriginRequestBudget.shared.pinQuietPeriodCapForTesting(0)
 
     private final class PhaseLog: @unchecked Sendable {
         private let lock = NSLock()
@@ -34,23 +38,21 @@ struct Issue410SourceStallVisibilityTests {
     /// `.reconnecting`, nothing it does is a delivery, so the axis must not read `.flowing` again, and the
     /// give-up must say `.exhausted` rather than claim the source came back.
     @Test("a refusing origin stays visible across the runway and the give-up",
-          .timeLimit(.minutes(2)))
+          .timeLimit(.minutes(3)))
     func refusedRefillHoldsTheStallThroughGiveUp() async throws {
-        AetherEngine.reconnectBackoffScaleForTesting = 0.02
-        defer { AetherEngine.reconnectBackoffScaleForTesting = 1.0 }
 
         // 8 MB of runway so the low-water refill is refused while the window still has plenty to serve:
         // the reads after the refusal are exactly the memory serves that used to report delivery.
         let firstRange: Int64 = 8 * 1024 * 1024
         let serverMaybe = ThrottledOriginServer(
             totalSize: 64 * 1024 * 1024,
-            respond: { _, offset, _ in offset < firstRange ? .serve206 : .status(500) }
+            respond: { _, offset, _ in offset < (firstRange - Int64(AVIOReader.rangeCheckBytes)) ? .serve206 : .status(500) }
         )
         let server = try #require(serverMaybe)
         defer { server.stop() }
 
         let reader = AVIOReader(url: URL(string: "http://127.0.0.1:\(server.port)/movie.bin")!,
-                                boundedInitialFetch: firstRange)
+                                boundedInitialFetch: firstRange, backoffScale: 0.02)
         defer { reader.markClosed(); reader.close() }
         let phases = PhaseLog()
         reader.onNetworkPhaseChanged = { phases.append($0) }
@@ -77,17 +79,15 @@ struct Issue410SourceStallVisibilityTests {
     /// The counterpart, so the rule cannot be satisfied by never reporting recovery: an origin that refuses
     /// once and then delivers must clear the axis off its own delivery.
     @Test("a transient refusal clears once the origin delivers again",
-          .timeLimit(.minutes(2)))
+          .timeLimit(.minutes(3)))
     func transientRefusalClearsOnDelivery() async throws {
-        AetherEngine.reconnectBackoffScaleForTesting = 0.02
-        defer { AetherEngine.reconnectBackoffScaleForTesting = 1.0 }
 
         let firstRange: Int64 = 1024 * 1024
         let refusals = OSAllocatedUnfairLockCounter()
         let serverMaybe = ThrottledOriginServer(
             totalSize: 8 * 1024 * 1024,
             respond: { _, offset, _ in
-                guard offset >= firstRange else { return .serve206 }
+                guard offset >= (firstRange - Int64(AVIOReader.rangeCheckBytes)) else { return .serve206 }
                 return refusals.bumpAndGet() <= 1 ? .status(500) : .serve206
             }
         )
@@ -95,7 +95,7 @@ struct Issue410SourceStallVisibilityTests {
         defer { server.stop() }
 
         let reader = AVIOReader(url: URL(string: "http://127.0.0.1:\(server.port)/movie.bin")!,
-                                boundedInitialFetch: firstRange)
+                                boundedInitialFetch: firstRange, backoffScale: 0.02)
         defer { reader.markClosed(); reader.close() }
         let phases = PhaseLog()
         reader.onNetworkPhaseChanged = { phases.append($0) }
@@ -123,10 +123,8 @@ struct Issue410SourceStallVisibilityTests {
     /// reads is erased by read-ahead paid for before the origin died, and the `.exhausted` the give-up just
     /// published does not survive the next read.
     @Test("bytes handed back out of memory do not clear the stall",
-          .timeLimit(.minutes(2)))
+          .timeLimit(.minutes(3)))
     func memoryServeDoesNotClearTheStall() async throws {
-        AetherEngine.reconnectBackoffScaleForTesting = 0.02
-        defer { AetherEngine.reconnectBackoffScaleForTesting = 1.0 }
 
         let runway: Int64 = 8 * 1024 * 1024
         let serverMaybe = ThrottledOriginServer(
@@ -137,14 +135,14 @@ struct Issue410SourceStallVisibilityTests {
         defer { server.stop() }
 
         let reader = AVIOReader(url: URL(string: "http://127.0.0.1:\(server.port)/movie.bin")!,
-                                boundedInitialFetch: runway)
+                                boundedInitialFetch: runway, backoffScale: 0.02)
         defer { reader.markClosed(); reader.close() }
         let phases = PhaseLog()
         reader.onNetworkPhaseChanged = { phases.append($0) }
         try reader.open()
 
         #expect(Self.readOnce(reader, at: 0, bytes: 64 * 1024) > 0)
-        #expect(Self.awaitRangeDelivered(reader), "the bounded initial range never completed")
+        try await Self.awaitRangeDelivered(reader)
 
         // Past winLookback + winTrimBatch, so a later read at 0 reaches the retained head span rather
         // than the window it walked out of.
@@ -173,13 +171,8 @@ struct Issue410SourceStallVisibilityTests {
 
     // MARK: - Reader drivers (same shape as ServedFromMemoryProgressTests)
 
-    private static func awaitRangeDelivered(_ reader: AVIOReader) -> Bool {
-        let deadline = Date().addingTimeInterval(20)
-        while Date() < deadline {
-            if !reader.hasLiveConnectionForTesting { return true }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        return false
+    private static func awaitRangeDelivered(_ reader: AVIOReader) async throws {
+        try await waitFor { !reader.hasLiveConnectionForTesting }
     }
 
     @discardableResult

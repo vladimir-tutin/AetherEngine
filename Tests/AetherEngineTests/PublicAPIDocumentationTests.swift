@@ -31,6 +31,7 @@ final class PublicAPIDocumentationTests: XCTestCase {
     /// covered by the member rule below; this list is about the value types a host holds.
     private static let hostFacingTypeFiles = [
         "PlayerState.swift",
+        "Audio/BitstreamPassthroughPolicy.swift",   // BitstreamCodec; the policy itself is internal
         "PlaybackErrorInfo.swift",
         "ProbeControl.swift",
         "PlaybackClock.swift",
@@ -40,6 +41,7 @@ final class PublicAPIDocumentationTests: XCTestCase {
         "NativeVideoFrameTime.swift",
         "SoftwareVideoFrameTime.swift",
         "View/AetherPlayerView.swift",
+        "Decoder/A53SEIParser.swift",   // VideoNALFraming; the parser itself is internal
         "IO/IOReader.swift",
         "IO/HLSIngest/HLSIngestError.swift",
         "Subtitles/ExternalSubtitleTrack.swift",
@@ -52,6 +54,7 @@ final class PublicAPIDocumentationTests: XCTestCase {
         "Diagnostics/EngineDiagnostics.swift",
         "Diagnostics/LiveTelemetry.swift",
         "Diagnostics/EngineLog.swift",
+        "Diagnostics/SourceNetworkDiagnostics.swift",
         "Network/EngineTLS.swift",
         "FrameExtractor/FrameExtractor.swift",
         "Recording/RecordingState.swift",

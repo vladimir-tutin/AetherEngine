@@ -56,7 +56,7 @@ final class LiveProductionHaltTests: XCTestCase {
             reason: .segmentStall, sourceReopenable: true),
             "cutter wedge exits to host retune; the provider will never cut again")
         XCTAssertTrue(HLSVideoEngine.shouldHaltLiveProduction(
-            reason: .sourceReplay, sourceReopenable: true))
+            reason: .sourceReplay, sourceReopenable: false))
         XCTAssertTrue(HLSVideoEngine.shouldHaltLiveProduction(
             reason: .eof, sourceReopenable: false),
             "host-provided custom-reader pump death delegates to host retune")
@@ -65,6 +65,9 @@ final class LiveProductionHaltTests: XCTestCase {
     }
 
     func testRecoverableExitsDoNotHaltLiveProduction() {
+        XCTAssertFalse(HLSVideoEngine.shouldHaltLiveProduction(
+            reason: .sourceReplay, sourceReopenable: true),
+            "fresh source continues the retained cache and its exact-packet history")
         XCTAssertFalse(HLSVideoEngine.shouldHaltLiveProduction(
             reason: .eof, sourceReopenable: true),
             "reopenable exits (URL source, or #199 engine-created ingest reader with a fresh-reader factory) resume cutting into the same provider")
@@ -148,15 +151,42 @@ final class LiveProductionHaltTests: XCTestCase {
         let released = expectation(description: "held blocking-reload waiter released")
         Thread.detachNewThread {
             // The reporter's shape: playlist ends at segment 11, AVPlayer holds ?_HLS_msn=12.
-            box.value = provider.waitForLiveSegment(index: 12, timeout: 10)
+            // A timeout out of reach, so only the halt can release it.
+            box.value = provider.waitForLiveSegment(index: 12, timeout: 600)
             released.fulfill()
         }
         while provider.parkedWaiterCount == 0 { usleep(200) }  // the park, not a guess at it
         provider.markLiveProductionHalted()
-        wait(for: [released], timeout: 2.0)
-        XCTAssertFalse(box.value, "released waiter must report the segment as unavailable, well before its 10s timeout")
+        wait(for: [released], timeout: 300)
+        XCTAssertFalse(box.value, "released waiter must report the segment as unavailable, well before its own timeout")
         XCTAssertFalse(provider.liveBlockingReloadEnabled,
                        "halted session must stop advertising CAN-BLOCK-RELOAD, beating the host override")
+    }
+
+    /// Audit HLS-203: a host retry resumes production, and the next blocking reload must hold again.
+    func testResumeLetsALiveHoldWaitAgainAfterAHalt() {
+        let cache = SegmentCache(forwardWindow: 10, backwardWindow: 10)
+        defer { cache.close() }
+        let provider = VideoSegmentProvider(
+            cache: cache, segments: segments(12), codecsString: "hvc1", supplementalCodecs: nil,
+            resolution: (1920, 1080), videoRange: .sdr, frameRate: 25.0, hdcpLevel: nil,
+            sourceBitrate: 8_000_000, isLive: true,
+            blockingReloadOverride: true)
+        provider.markLiveProductionHalted()
+        XCTAssertFalse(provider.waitForLiveSegment(index: 12, timeout: 600), "halted: answers at once")
+        provider.resumeLiveProduction()
+
+        final class ResultBox: @unchecked Sendable { var value = false }
+        let box = ResultBox()
+        let released = expectation(description: "resumed hold released by the new segment")
+        Thread.detachNewThread {
+            box.value = provider.waitForLiveSegment(index: 12, timeout: 600)
+            released.fulfill()
+        }
+        while provider.parkedWaiterCount == 0 { usleep(200) }
+        provider.appendLiveSegment(index: 12, startSeconds: 48, durationSeconds: 4)
+        wait(for: [released], timeout: 300)
+        XCTAssertTrue(box.value, "after resume the hold waits for the segment instead of answering at once")
     }
 
     // MARK: - Server 503 on unsatisfiable held reload (socket level)
@@ -176,7 +206,7 @@ final class LiveProductionHaltTests: XCTestCase {
             semaphore.signal()
         }
         task.resume()
-        XCTAssertEqual(semaphore.wait(timeout: .now() + 5), .success, "request to \(url) timed out")
+        XCTAssertEqual(semaphore.wait(timeout: .now() + 120), .success, "request to \(url) timed out")
         if let error = box.error { throw error }
         return (box.status, box.body)
     }

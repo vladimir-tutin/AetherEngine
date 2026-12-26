@@ -51,6 +51,41 @@ struct Issue432SynthesizedTimestampStrideTests {
             packetDuration: -1, observedStride: -5, fallbackDuration: -40) == 1)
     }
 
+    /// Audit SEG-101: the packet-duration arm was the one left uncapped, so a crafted BlockDuration
+    /// just under the source bound walked nine packets to Int64.max.
+    @Test("every arm of the cascade is capped at one second of ticks")
+    func strideIsCapped() {
+        let cap: Int64 = 90_000
+        #expect(HLSSegmentProducer.repairStrideTicks(
+            packetDuration: (1 << 60) - 1, observedStride: 0, fallbackDuration: 0, maxStrideTicks: cap) == cap)
+        #expect(HLSSegmentProducer.repairStrideTicks(
+            packetDuration: 0, observedStride: 1 << 40, fallbackDuration: 0, maxStrideTicks: cap) == cap)
+        #expect(HLSSegmentProducer.repairStrideTicks(
+            packetDuration: 0, observedStride: 0, fallbackDuration: 1 << 40, maxStrideTicks: cap) == cap)
+        #expect(HLSSegmentProducer.repairStrideTicks(
+            packetDuration: 1800, observedStride: 0, fallbackDuration: 0, maxStrideTicks: cap) == 1800)
+        #expect(HLSSegmentProducer.repairStrideTicks(
+            packetDuration: 1800, observedStride: 0, fallbackDuration: 0, maxStrideTicks: 0) == 1)
+    }
+
+    @Test("a synthesized timestamp that would leave the source range drops the packet instead")
+    func synthesizedWalkStaysInRange() {
+        #expect(HLSSegmentProducer.synthesizedDts(anchor: 1000, stride: 1800) == 2800)
+        #expect(HLSSegmentProducer.synthesizedDts(anchor: (1 << 60) - 10, stride: 90_000) == nil)
+        #expect(HLSSegmentProducer.synthesizedDts(anchor: Int64.max - 5, stride: 10) == nil)
+        var anchor: Int64 = 0
+        for _ in 0..<9 {
+            let stride = HLSSegmentProducer.repairStrideTicks(
+                packetDuration: (1 << 60) - 1, observedStride: 0, fallbackDuration: 0, maxStrideTicks: 90_000)
+            guard let next = HLSSegmentProducer.synthesizedDts(anchor: anchor, stride: stride) else {
+                Issue.record("a one-second stride from 0 cannot leave the range")
+                return
+            }
+            anchor = next
+        }
+        #expect(anchor == 9 * 90_000)
+    }
+
     // MARK: - Learning the stride from the source
 
     @Test("a forward delta inside the cap becomes the stride")
@@ -78,6 +113,46 @@ struct Issue432SynthesizedTimestampStrideTests {
         // The reporter's origin renumbers on reconnect; a 100 s jump must not become the stride.
         #expect(HLSSegmentProducer.updatedStrideTicks(
             current: 1800, previousDts: 90_000, dts: 9_090_000, maxStrideTicks: 90_000) == 1800)
+    }
+
+    @Test("AE#996: a multi-frame PES teaches the per-packet stride, not the PES interval")
+    func multiFramePESStride() {
+        // MediaTailor programme audio: 16 AAC frames of 1920 ticks per PES, only the first
+        // carries the PES timestamp. The genuine delta is 30720 over 16 packets.
+        #expect(HLSSegmentProducer.updatedStrideTicks(
+            current: 0, previousDts: 4_594_970_405, dts: 4_595_001_125,
+            maxStrideTicks: 90_000, packetsSincePrevious: 16) == 1920)
+    }
+
+    @Test("AE#996: the synthesized run of a multi-frame PES ends before the next PES timestamp")
+    func multiFramePESWalkStaysBehindNextGenuine() {
+        let framesPerPES = 16
+        let frame: Int64 = 1920
+        var stride: Int64 = 0
+        var lastGenuine = Int64.min
+        var sinceGenuine = 0
+        var anchor = Int64.min
+        var backwardJumps = 0
+        for packet in 0..<(framesPerPES * 20) {
+            let genuine = packet % framesPerPES == 0
+            if genuine {
+                let dts = Int64(packet) * frame
+                if anchor != Int64.min, dts <= anchor { backwardJumps += 1 }
+                stride = HLSSegmentProducer.updatedStrideTicks(
+                    current: stride, previousDts: lastGenuine, dts: dts,
+                    maxStrideTicks: 90_000, packetsSincePrevious: sinceGenuine + 1)
+                lastGenuine = dts
+                sinceGenuine = 0
+                anchor = dts
+            } else {
+                sinceGenuine += 1
+                let step = HLSSegmentProducer.repairStrideTicks(
+                    packetDuration: 0, observedStride: stride, fallbackDuration: 0, maxStrideTicks: 90_000)
+                anchor += step
+            }
+        }
+        #expect(backwardJumps == 0)
+        #expect(stride == frame)
     }
 
     // MARK: - What the cutter does with the synthesized timeline

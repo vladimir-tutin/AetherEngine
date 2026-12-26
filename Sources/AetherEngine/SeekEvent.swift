@@ -33,6 +33,12 @@ public struct SeekEvent: Sendable, Equatable {
         case programmatic
         case nativeScrub
         case deferred
+        /// A `.skip` or `.changePosition` from the system (Control Center, the lock screen, the iPhone
+        /// Remote, AirPods) that the engine carried out itself, because it owns Now Playing and
+        /// `nowPlayingCommandInterceptor` left the command to it (AE#1088).
+        case remoteCommand
+        /// A skip button in the Picture in Picture window of the software route (AE#1088).
+        case pictureInPicture
     }
 
     /// Why a seek never reached a host.
@@ -41,6 +47,11 @@ public struct SeekEvent: Sendable, Equatable {
         case noActiveSession
         /// Live source without a DVR window; there is no seekable range to land in.
         case liveWithoutDVR
+        /// The source can only be read forwards; a duration does not make it seekable.
+        case sourceNotSeekable
+        /// The target is before a `LoadOptions.timelineOrigin` stream's first segment. The engine sent it
+        /// on `timelineGapSeek` for the host to reopen the stream there.
+        case beforeTimelineOrigin
     }
 
     public enum Outcome: Sendable, Equatable {
@@ -49,8 +60,9 @@ public struct SeekEvent: Sendable, Equatable {
         /// The picture is at the target: AVPlayer reported the landing, or the rendered frame reached the
         /// scrub target. This is the only outcome that means "safe to read the clock".
         case landed(renderedTime: Double)
-        /// The engine spent its recovery budget without the source serving the target. The clock is held
-        /// AT the target and the seek stays alive, so a `.landed` under this `id` can still follow.
+        /// Positioning did not complete within its budget. Native AVPlayer recovery may keep the
+        /// target pending and later emit `.landed` under this `id`. A software positioning failure
+        /// instead reports a terminal pipeline error without finalizing the requested clock.
         case stalled
         /// A newer seek took over before this one settled; the newer one's `.began` carries its target.
         case superseded
@@ -64,12 +76,19 @@ public struct SeekEvent: Sendable, Equatable {
     public let outcome: Outcome
     /// Seek destination on the `currentTime` axis.
     public let target: Double
+    /// Where the playhead stood when the seek was asked for, on the same axis as `target` (AE#1088).
+    /// A remote skip carries the position its target was computed from, and a seek replayed from the
+    /// load stash keeps the position from before the stash, not the optimistic clock it published.
+    /// Nil for `.nativeScrub`, whose starting point AVKit does not report, and for the engine's own
+    /// live rejoin.
+    public let departure: Double?
 
-    public init(id: UInt64, origin: Origin, outcome: Outcome, target: Double) {
+    public init(id: UInt64, origin: Origin, outcome: Outcome, target: Double, departure: Double? = nil) {
         self.id = id
         self.origin = origin
         self.outcome = outcome
         self.target = target
+        self.departure = departure
     }
 
     /// True for the three outcomes that end a seek's in-flight window. A `.stalled` seek is finished as
@@ -92,7 +111,8 @@ extension SeekEvent: CustomStringConvertible {
         case .superseded: outcomeText = "superseded"
         case .rejected(let reason): outcomeText = "rejected(\(reason.rawValue))"
         }
-        return "seek#\(id) \(origin.rawValue) \(outcomeText) target=\(String(format: "%.2f", target))"
+        let from = departure.map { " from=\(String(format: "%.2f", $0))" } ?? ""
+        return "seek#\(id) \(origin.rawValue) \(outcomeText) target=\(String(format: "%.2f", target))\(from)"
     }
 }
 

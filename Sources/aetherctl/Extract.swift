@@ -29,7 +29,7 @@ private func writePNG(_ image: CGImage, to path: String) -> Bool {
 
 func runExtract(url: URL, at seconds: Double, mode: FrameMode, loops: Int, maxWidth: Int) -> Int32 {
     EngineLog.handler = { print($0) }
-    print("aetherctl extract: \(url.absoluteString) at=\(seconds)s mode=\(mode) loops=\(loops)")
+    print(EngineLog.redacted("aetherctl extract: \(url.absoluteString) at=\(seconds)s mode=\(mode) loops=\(loops)"))
     print("")
 
     let extractor = FrameExtractor(url: url, httpHeaders: [:])
@@ -43,6 +43,7 @@ func runExtract(url: URL, at seconds: Double, mode: FrameMode, loops: Int, maxWi
         let image: CGImage? = runBlocking {
             switch mode {
             case .thumbnail: return await extractor.thumbnail(at: pos, maxWidth: maxWidth)
+            case .preview:   return await extractor.preview(at: pos, maxWidth: maxWidth)
             case .snapshot:  return await extractor.snapshot(at: pos, maxSize: nil)
             }
         }

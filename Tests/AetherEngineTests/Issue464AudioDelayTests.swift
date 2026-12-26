@@ -111,7 +111,7 @@ struct Issue464PlacementRationaleTests {
     }
 
     @Test("a backwards audio step is clamped away, so a smaller offset cannot be spliced mid-track")
-    func sanitizerEatsABackwardsStep() {
+    func sanitizerEatsABackwardsStep() throws {
         // The naive loopback implementation lowers the muxer's offset and keeps cutting into the same
         // output track. OutputTimestampSanitizer enforces strictly increasing DTS per stream, so the
         // overlap the change creates is not delivered: it is clamped to last+1 and the audio stays
@@ -119,7 +119,8 @@ struct Issue464PlacementRationaleTests {
         var sanitizer = OutputTimestampSanitizer()
         let audio: Int32 = 1
         _ = sanitizer.sanitize(streamIndex: audio, pts: 48000, dts: 48000)
-        let stepBack = sanitizer.sanitize(streamIndex: audio, pts: 43200, dts: 43200)   // -100 ms @48k
+        let clamped = sanitizer.sanitize(streamIndex: audio, pts: 43200, dts: 43200)   // -100 ms @48k
+        let stepBack = try #require(clamped)
         #expect(stepBack.dts == 48001, "the backwards step was clamped, not honoured")
         #expect(stepBack.pts >= stepBack.dts)
     }
@@ -258,5 +259,34 @@ struct Issue464LoadOptionTests {
     @Test("it defaults to untouched")
     func defaultsToZero() {
         #expect(LoadOptions().audioDelaySeconds == 0)
+    }
+}
+
+@Suite("AE#1302 the bitstream lead-in mark survives an audio delay")
+struct Issue1302LeadInMarkTests {
+
+    @Test("a retimed copy keeps the mark, so Remote IO still plays the start of a run as zeros",
+          .timeLimit(.minutes(3)))
+    func leadInMarkSurvivesRetiming() throws {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2,
+            mBitsPerChannel: 16, mReserved: 0)
+        var format: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil,
+                                       magicCookieSize: 0, magicCookie: nil, extensions: nil,
+                                       formatDescriptionOut: &format)
+        let description = try #require(format)
+        let bytes = [UInt8](repeating: 0, count: 1536 * 4)
+        let made = bytes.withUnsafeBytes {
+            AudioSampleBuffers.make(bytes: $0, time: CMTime(value: 0, timescale: 48_000),
+                                    formatDescription: description, sampleCount: 1536, compressedPacket: false)
+        }
+        let buffer = try #require(made)
+        AudioOutput.markLeadIn(buffer)
+        let copy = AudioOutput.retimed(buffer, by: CMTime(value: 150, timescale: 1000))
+        #expect(CMSampleBufferGetPresentationTimeStamp(copy) != CMSampleBufferGetPresentationTimeStamp(buffer))
+        #expect(CMGetAttachment(copy, key: AudioOutput.burstLeadInKey, attachmentModeOut: nil) != nil)
     }
 }

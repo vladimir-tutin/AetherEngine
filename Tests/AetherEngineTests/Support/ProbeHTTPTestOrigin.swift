@@ -8,6 +8,8 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
     struct Request: Sendable {
         let method: String
         let range: String?
+        /// Read on the origin's own thread, so a starved cooperative pool does not move it.
+        var arrivedAt: ContinuousClock.Instant = .now
     }
 
     private struct State {
@@ -21,20 +23,31 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
 
     let port: UInt16
     let blocked = ProbeTestGate()
+    /// Every request that arrives after `holdLaterRequests()` waits here, before its response head,
+    /// until the test opens the gate (or `stop()` does).
+    let held = ProbeTestGate()
+    private let holding = ProbeTestBox(false)
     private let listener: Int32
     private let wakeRead: Int32
     private let wakeWrite: Int32
     private let data: Data
     private let stage: Stage?
+    private let stallOpenEndedBody: Bool
     private let onBlocked: @Sendable () -> Void
+    private let response: (@Sendable (Request, Int) -> Data?)?
     private let state = ProbeTestBox(State())
 
-    init(data: Data, stage: Stage? = nil, onBlocked: @escaping @Sendable () -> Void = {}) throws {
+    init(data: Data, stage: Stage? = nil, stallOpenEndedBody: Bool = false,
+         onBlocked: @escaping @Sendable () -> Void = {},
+         response: (@Sendable (Request, Int) -> Data?)? = nil) throws {
         self.data = data
         self.stage = stage
+        self.stallOpenEndedBody = stallOpenEndedBody
         self.onBlocked = onBlocked
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        self.response = response
+        guard let (fd, boundPort) = LoopbackPort.listen(backlog: 16) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
         var wake: [Int32] = [-1, -1]
         var initialized = false
         defer {
@@ -43,23 +56,6 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
                 for pipeFD in wake where pipeFD >= 0 { Darwin.close(pipeFD) }
             }
         }
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        address.sin_port = 0
-        let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0, listen(fd, 16) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let named = withUnsafeMutablePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
-        }
-        guard named == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         guard pipe(&wake) == 0,
               fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
               fcntl(wake[1], F_SETFL, O_NONBLOCK) == 0 else {
@@ -68,12 +64,14 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
         listener = fd
         wakeRead = wake[0]
         wakeWrite = wake[1]
-        port = UInt16(bigEndian: address.sin_port)
+        port = boundPort
         initialized = true
         Thread.detachNewThread { self.acceptLoop() }
     }
 
     var requests: [Request] { state.value.requests }
+
+    func holdLaterRequests() { holding.update { $0 = true } }
     var failure: String? { state.value.failure }
     var isStopped: Bool {
         let snapshot = state.value
@@ -96,6 +94,7 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
             for fd in state.connections { shutdown(fd, SHUT_RDWR) }
         }
         blocked.open()
+        held.open()
     }
 
     private func acceptLoop() {
@@ -167,7 +166,13 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
             $0.requests.append(request)
         }
         if stage == .headers, index == 0 { park() }
+        if holding.value { held.wait() }
         guard !state.value.stopping else { return }
+
+        if let custom = response?(request, index) {
+            _ = writeFully(fd, data: custom)
+            return
+        }
 
         var start = 0
         var end = data.count - 1
@@ -188,6 +193,7 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
         }
         let ranged = request.range != nil
         let header = "HTTP/1.1 \(ranged ? "206 Partial Content" : "200 OK")\r\n"
+            + "Content-Type: application/octet-stream\r\n"
             + "Content-Length: \(end - start + 1)\r\n"
             + (ranged ? "Content-Range: bytes \(start)-\(end)/\(data.count)\r\n" : "")
             + "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
@@ -195,7 +201,8 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
         guard request.method != "HEAD" else { return }
         // The open-ended GET is the response-header-only size probe. Park the subsequent
         // finite chunk request only, after its headers but before its first payload byte.
-        if stage == .body, request.range != nil, request.range != "bytes=0-" { park() }
+        if stage == .body, request.range != nil,
+           stallOpenEndedBody || request.range != "bytes=0-" { park() }
         guard !state.value.stopping else { return }
         _ = writeFully(fd, data: data.subdata(in: start..<(end + 1)))
     }

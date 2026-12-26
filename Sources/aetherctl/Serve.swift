@@ -6,7 +6,10 @@ import AetherEngine
 func runServe(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = false,
               dolbyVisionHandling: DolbyVisionHandling = .automatic,
               nativeSubsIndex: Int? = nil, startPosition: Double? = nil,
-              audioDelayMs: Int = 0) -> Never {
+              audioDelayMs: Int = 0, iFrames: Bool = false,
+              objectAudioRendering: ObjectAudioRendering = .off, audioStreamIndex: Int32? = nil,
+              stereo: StereoPresentation? = nil, untaggedColor: UntaggedVideoColor = .standard,
+              pictureArea: CGRect? = nil) -> Never {
     EngineLog.handler = { line in
         let timestamp = ISO8601DateFormatter.string(
             from: Date(),
@@ -22,7 +25,18 @@ func runServe(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = fal
     if let idx = nativeSubsIndex { flagSuffix += " [--native-subs \(idx)]" }
     if let pos = startPosition { flagSuffix += " [--start-position \(pos)]" }
     if audioDelayMs != 0 { flagSuffix += " [--audio-delay \(audioDelayMs)]" }
-    print("aetherctl serve: \(url.absoluteString)\(flagSuffix)")
+    if iFrames { flagSuffix += " [--iframes]" }
+    switch objectAudioRendering {
+    case .apac(let layout): flagSuffix += " [--atmos-bed \(layout.rawValue)]"
+    case .lpcm(let layout): flagSuffix += " [--atmos-bed \(layout.rawValue) --bed-format lpcm]"
+    case .render(let layout): flagSuffix += " [--atmos-bed \(layout.rawValue) --bed-format auto]"
+    case .off: break
+    }
+    if let audioStreamIndex { flagSuffix += " [--audio-index \(audioStreamIndex)]" }
+    if let stereo { flagSuffix += " [--stereo \(stereo)]" }
+    if untaggedColor != .standard { flagSuffix += " [--untagged-color \(untaggedColor)]" }
+    if let pictureArea { flagSuffix += " [--picture-area \(pictureArea)]" }
+    print(EngineLog.redacted("aetherctl serve: \(url.absoluteString)\(flagSuffix)"))
     print("")
 
     let engine = HLSVideoEngine(
@@ -32,7 +46,14 @@ func runServe(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = fal
         dolbyVisionHandling: dolbyVisionHandling,
         // AE#532: a session gates this on its own probe; the harness has none, so it asks the audit
         // for the whole verdict. A source with nothing to correct never gets past the gate inside.
-        dolbyVisionRPUProfile: DolbyVisionRecordAudit.rpuCorrection(url: url)
+        dolbyVisionRPUProfile: DolbyVisionRecordAudit.rpuCorrection(url: url),
+        audioSourceStreamIndexOverride: audioStreamIndex,
+        objectAudioRendering: objectAudioRendering,
+        // nil (no flag) is the session as this system gets it; a flag resolves it as visionOS would.
+        stereoPresentation: stereo ?? .automatic,
+        declaredPictureArea: pictureArea,
+        stereoOnAnySystem: stereo != nil,
+        untaggedVideoColor: untaggedColor
     )
     // Resume anchor exactly like AetherEngine.loadNative's load(startPosition:) (#99 repro).
     engine.initialStartSeconds = startPosition
@@ -42,6 +63,10 @@ func runServe(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = fal
     // Enable native WebVTT subtitle renditions before start() so the master declares the SUBTITLES group (#55). Must precede start().
     if nativeSubsIndex != nil {
         engine.requestNativeSubtitleTrack()
+    }
+    // AE#682: the LoadOptions.serveIFramePlaylist path. Must precede start().
+    if iFrames {
+        engine.requestIFramePlaylist()
     }
     let playbackURL: URL
     do {
@@ -97,7 +122,7 @@ func runValidate(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = 
     var flagSuffix = dvModeAvailable ? "" : " [--no-dv]"
     if forceDVWithoutDisplay { flagSuffix += " [--force-dv]" }
     if dolbyVisionHandling == .baseLayerOnly { flagSuffix += " [--dv-base-layer]" }
-    print("aetherctl validate: \(url.absoluteString)\(flagSuffix)")
+    print(EngineLog.redacted("aetherctl validate: \(url.absoluteString)\(flagSuffix)"))
     print("")
 
     let engine = HLSVideoEngine(
@@ -149,4 +174,38 @@ func runValidate(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = 
     print("")
     print("mediastreamvalidator exit code: \(process.terminationStatus)")
     return process.terminationStatus
+}
+
+// MARK: - picture area survey
+
+/// AE#1260: `serve --detect-picture-area [--picture-area-budget S]` runs the survey a load runs for
+/// `LoadOptions.declaresDetectedPictureArea`, prints it, and serves with the area it would declare.
+func surveyPictureArea(url: URL, budgetSeconds: Double) -> CGRect? {
+    EngineLog.handler = { print($0) }
+    let duration: Double
+    do {
+        duration = try AetherEngine.probe(url: url).durationSeconds
+    } catch {
+        print("ERROR: --detect-picture-area could not probe the source: \(error)")
+        exit(1)
+    }
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = UncheckedBox<PictureAreaDetection?>(nil)
+    Task.detached {
+        let extractor = FrameExtractor(url: url, httpHeaders: [:])
+        box.value = await PictureAreaSurvey.run(
+            source: extractor, duration: duration,
+            budget: .milliseconds(Int64(min(max(0, budgetSeconds.isNaN ? 0 : budgetSeconds), 60) * 1000)))
+        semaphore.signal()
+        await extractor.shutdown()
+    }
+    semaphore.wait()
+    switch box.value {
+    case .settled(let area)?:
+        print("picture area survey: settled \(area.rect)" + (area.isFullFrame ? " (full frame, nothing to declare)" : ""))
+        return area.isFullFrame ? nil : area.rect
+    default:
+        print("picture area survey: unsettled, nothing declared")
+        return nil
+    }
 }

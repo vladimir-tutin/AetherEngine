@@ -24,7 +24,7 @@ import Foundation
 /// other's timing is worth more than running them concurrently. The stall threshold and the consumer
 /// pace are deliberately NOT process-wide hooks: swift-testing runs suites in parallel, and a hook
 /// that every reader reads at init would reach into whatever suite happens to run alongside this one.
-@Suite("Silent transport death (#309)", .serialized)
+@Suite("Silent transport death (#309)", .serialized, .offCooperativePool)
 struct Issue309SilentTransportDeathTests {
 
     private static let totalSize: Int64 = 256 * 1024 * 1024
@@ -32,7 +32,9 @@ struct Issue309SilentTransportDeathTests {
     /// keeps the silent generation off offset 0, where the speculative tail fetch and the open's
     /// own from-zero request live.
     private static let firstRange: Int64 = 2 * 1024 * 1024
-    private static var silenceOffset: Int64 { firstRange }
+    // AE#958: the refill at the frontier re-reads the held bytes before it to check the origin, so the
+    // request the origin sees starts that much earlier.
+    private static var silenceOffset: Int64 { firstRange - Int64(AVIOReader.rangeCheckBytes) }
 
     /// Snapshot taken from the ORIGIN's thread at the moment it receives a given request, which is
     /// the only way to observe how much read-ahead the reader still held when it asked for the
@@ -77,7 +79,7 @@ struct Issue309SilentTransportDeathTests {
     /// setting it would throttle the readers of every suite swift-testing happens to run in parallel
     /// with this one. Pacing here is local by construction.
     private static func read(_ reader: AVIOReader, bytes target: Int, sliceCap: Int = 256 * 1024,
-                            deadline: TimeInterval = 30, bytesPerSecond: Int = 0) -> Int {
+                            deadline: TimeInterval = 120, bytesPerSecond: Int = 0) -> Int {
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: sliceCap)
         defer { buf.deallocate() }
         var got = 0
@@ -93,10 +95,41 @@ struct Issue309SilentTransportDeathTests {
         return got
     }
 
+    // MARK: - The open keeps its own budget
+
+    /// The watchdog's threshold is a verdict on a transfer that stopped, and the first byte of the
+    /// open is not that: `SourceOpenPolicy.firstByteTimeout` is the budget for it, and a host sets it
+    /// for an origin that is known to be slow to answer (a NAS spinning up). Ended at the stall
+    /// threshold instead, both open attempts were cut at it and the open failed with `noResponse`:
+    /// measured with this origin, 0.4 s opened and 0.8 s failed in 1.3 s, every time. That is also
+    /// the shape #309's own detection test failed in on a loaded CI runner, where a first byte took
+    /// longer than its 0.6 s threshold.
+    ///
+    /// One read, not a byte count: the open returns once its first bytes are in the window, so that
+    /// read is answered from them. Reading on would ask the body to flow without a 0.3 s gap, and a
+    /// runner that pauses for longer ends the flow, after which every replacement's 1.5 s first byte
+    /// is judged by the 0.3 s threshold, so the read waited out its retries and came back short
+    /// (CI 2026-11-04, reproduced by an origin that goes silent after 16 KB: 16 KB in 90 s).
+    @Test("an open whose first byte is slower than the stall threshold still opens",
+          .timeLimit(.minutes(3)))
+    func slowFirstByteOpens() throws {
+        let serverMaybe = ThrottledOriginServer(totalSize: Self.totalSize, firstByteDelayUs: { _ in 1_500_000 })
+        let server = try #require(serverMaybe)
+        defer { server.stop() }
+        let reader = AVIOReader(url: URL(string: "http://127.0.0.1:\(server.port)/movie.bin")!,
+                                boundedInitialFetch: Self.firstRange,
+                                connStallTimeout: 0.3)
+        defer { reader.markClosed(); reader.close() }
+        try reader.open()
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64 * 1024)
+        defer { buf.deallocate() }
+        #expect(reader.read(into: buf, size: 64 * 1024) > 0)
+    }
+
     // MARK: - Detection
 
     @Test("a flow that dies mid-window is ended without any read blocking on it",
-          .timeLimit(.minutes(2)))
+          .timeLimit(.minutes(3)))
     func deadFlowIsEndedWithoutAWaitingRead() async throws {
         let stallTimeout: TimeInterval = 0.6
         let silenceOffset = Self.silenceOffset
@@ -119,14 +152,14 @@ struct Issue309SilentTransportDeathTests {
         // wait for that range to complete before consuming. Then consume enough to put the refill on
         // the wire and far less than the 4 MB it delivers: from here on every read is satisfied from
         // the window, which is precisely the state that used to defer detection indefinitely.
-        try await waitFor(upTo: .seconds(10)) { !reader.hasLiveConnectionForTesting }
+        try await waitFor { !reader.hasLiveConnectionForTesting }
         #expect(Self.read(reader, bytes: 1024 * 1024) == 1024 * 1024)
-        try await waitFor(upTo: .seconds(5)) { server.requestedRanges.contains { $0.start == silenceOffset } }
+        try await waitFor { server.requestedRanges.contains { $0.start == silenceOffset } }
         #expect(server.requestedRanges.contains { $0.start == silenceOffset },
                 "the frontier refill never went out: \(server.requestedRanges)")
 
         // No reads at all from here: the consumer is parked, exactly as a paused player is.
-        try await waitFor(upTo: .seconds(stallTimeout * 6)) { !reader.hasLiveConnectionForTesting }
+        try await waitFor { !reader.hasLiveConnectionForTesting }
 
         #expect(!reader.hasLiveConnectionForTesting,
                 "a connection that delivered nothing for \(stallTimeout)s is still installed")
@@ -139,11 +172,9 @@ struct Issue309SilentTransportDeathTests {
                 "the dead flow was re-requested while nothing drained: \(server.requestedRanges)")
     }
 
-    @Test("a generation that never sees a first byte is ended too", .timeLimit(.minutes(2)))
+    @Test("a generation that never sees a first byte is ended too", .timeLimit(.minutes(3)))
     func headersWithoutABodyAreEnded() async throws {
         let stallTimeout: TimeInterval = 0.6
-        AetherEngine.reconnectBackoffScaleForTesting = 0.02
-        defer { AetherEngine.reconnectBackoffScaleForTesting = 1.0 }
 
         let silenceOffset = Self.silenceOffset
         let attempts = AttemptCounter()
@@ -157,14 +188,14 @@ struct Issue309SilentTransportDeathTests {
         defer { server.stop() }
         let reader = AVIOReader(url: URL(string: "http://127.0.0.1:\(server.port)/movie.bin")!,
                                 boundedInitialFetch: Self.firstRange,
-                                connStallTimeout: stallTimeout)
+                                connStallTimeout: stallTimeout, backoffScale: 0.02)
         defer { reader.markClosed(); reader.close() }
         try reader.open()
 
-        try await waitFor(upTo: .seconds(10)) { !reader.hasLiveConnectionForTesting }
+        try await waitFor { !reader.hasLiveConnectionForTesting }
         #expect(Self.read(reader, bytes: 512 * 1024) == 512 * 1024)
-        try await waitFor(upTo: .seconds(5)) { server.requestedRanges.contains { $0.start == silenceOffset } }
-        try await waitFor(upTo: .seconds(stallTimeout * 6)) { !reader.hasLiveConnectionForTesting }
+        try await waitFor { server.requestedRanges.contains { $0.start == silenceOffset } }
+        try await waitFor { !reader.hasLiveConnectionForTesting }
 
         #expect(!reader.hasLiveConnectionForTesting,
                 "a request answered with headers and no body stayed installed")
@@ -189,13 +220,18 @@ struct Issue309SilentTransportDeathTests {
 
         let silenceOffset = Self.silenceOffset
         let silentBytes: Int64 = 4 * 1024 * 1024
-        let frontierAfterSilence = silenceOffset + silentBytes
+        let frontierAfterSilence = silenceOffset + silentBytes - Int64(AVIOReader.rangeCheckBytes)
+        let silenceEnd = silenceOffset + silentBytes
         let probe = RunwayProbe()
+        // The death is tied to the bytes, not to one request offset: a loaded runner can freeze the
+        // origin past the 0.5 s stall, the reader then re-requests from inside the doomed stretch,
+        // and a plain 206 for that request meant the death never happened (CI, 2026-11-16).
         let serverMaybe = ThrottledOriginServer(
             totalSize: Self.totalSize,
             respond: { _, offset, _ in
                 if offset == frontierAfterSilence { probe.recordRunway() }
-                return offset == silenceOffset ? .serveThenGoSilent(afterBytes: silentBytes) : .serve206
+                guard offset >= silenceOffset, offset < frontierAfterSilence else { return .serve206 }
+                return .serveThenGoSilent(afterBytes: silenceEnd - offset)
             })
         let server = try #require(serverMaybe)
         defer { server.stop() }
@@ -209,8 +245,7 @@ struct Issue309SilentTransportDeathTests {
         // Read straight through the death. 7 MB is past everything the silenced generation and the
         // first range delivered (6 MB), so completing it can only happen through a replacement.
         let target = 7 * 1024 * 1024
-        let got = Self.read(reader, bytes: target, deadline: 60,
-                            bytesPerSecond: consumerBytesPerSecond)
+        let got = Self.read(reader, bytes: target, bytesPerSecond: consumerBytesPerSecond)
         #expect(got == target, "read stopped at \(got / 1024) KB of \(target / 1024) KB")
 
         let runway = try #require(probe.runwayAtRequest,
@@ -221,7 +256,7 @@ struct Issue309SilentTransportDeathTests {
 
     // MARK: - Regression
 
-    @Test("a backpressure-parked reader is not treated as a dead flow", .timeLimit(.minutes(2)))
+    @Test("a backpressure-parked reader is not treated as a dead flow", .timeLimit(.minutes(3)))
     func parkedIsNotStalled() async throws {
         let stallTimeout: TimeInterval = 0.5
 
@@ -235,7 +270,7 @@ struct Issue309SilentTransportDeathTests {
         // Nobody consumes: the window fills to high water, the connection is ended on purpose, and
         // from then on there is no delivery at all. That is the state the watchdog must NOT read as
         // a fault, or every paused player would reconnect on a timer.
-        try await waitFor(upTo: .seconds(5)) { reader.windowDiagnostics.parked }
+        try await waitFor { reader.windowDiagnostics.parked }
         try await Task.sleep(for: .seconds(stallTimeout * 4))
 
         #expect(reader.windowDiagnostics.parked, "the high-water end must still own this state")

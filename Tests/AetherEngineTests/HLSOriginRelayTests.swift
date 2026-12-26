@@ -36,7 +36,9 @@ struct HLSOriginRelayAddressingTests {
             string: "https://jf.example.com/Videos/abc/master.m3u8?MediaSourceId=x&api_key=\(secret)")!
         let local = try #require(relay.localURL(for: origin, port: 51234, token: token))
         let text = local.absoluteString
-        for fragment in [secret, "jf", "example", "Videos", "master", "api", "MediaSourceId"] {
+        // Fragments long enough to mean something: the reference is random base64, and a two-letter
+        // fragment ("jf") turns up in it by chance on about one run in twenty (CI, 2026-09-28).
+        for fragment in [secret, "jf.example", "example", "Videos", "master.m3u8", "api_key", "MediaSourceId"] {
             #expect(!text.contains(fragment), "\(fragment) is readable in \(text)")
         }
         #expect(!text.contains("%"), "the reference should need no escaping: \(text)")
@@ -84,6 +86,33 @@ struct HLSOriginRelayAddressingTests {
         #expect(HLSOriginRelay.originKey(for: URL(string: "https://a.example.com:8920/x")!) == "https://a.example.com:8920")
         #expect(HLSOriginRelay.originKey(for: URL(string: "http://a.example.com/x")!) == "http://a.example.com")
         #expect(HLSOriginRelay.originKey(for: URL(string: "file:///tmp/x")!) == nil)
+        #expect(HLSOriginRelay.originKey(for: URL(string: "file://localhost/tmp/x")!) == nil)
+        #expect(HLSOriginRelay.originKey(for: URL(string: "ftp://a.example.com/x")!) == nil)
+        #expect(HLSOriginRelay.originKey(for: URL(string: "HTTPS://a.example.com/x")!) == "https://a.example.com")
+    }
+
+    @Test("A playlist that names a local file gets no byte of it back")
+    func playlistNamedFileIsRefused() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("relay-file-\(UUID().uuidString).ts")
+        try Data("sandbox bytes".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let named = try #require(URL(string: "file://localhost\(file.path)"))
+
+        let relay = HLSOriginRelay()
+        let server = HLSLocalServer(relay: relay)
+        try server.start()
+        defer { server.stop(); relay.stop() }
+        let origin = URL(string: "https://127.0.0.1:9/hls/media.m3u8")!
+        relay.grantCredentials(to: origin)
+
+        _ = relay.rewritePlaylist(
+            "#EXTM3U\n#EXTINF:6.0,\n\(named.absoluteString)\n", relativeTo: origin,
+            port: server.port, token: server.pathToken)
+
+        let local = try #require(relay.localURL(
+            for: named, port: server.port, token: server.pathToken))
+        #expect(try await status(of: local) == 404)
     }
 
     @Test("Sub-resources follow the address the request arrived on")
@@ -102,7 +131,7 @@ struct HLSOriginRelayAddressingTests {
     func rewritesMediaPlaylist() throws {
         let relay = HLSOriginRelay()
         let origin = URL(string: "https://media.example.com/hls/media.m3u8?ApiKey=k")!
-        relay.admit(origin)
+        relay.grantCredentials(to: origin)
 
         let playlist = """
             #EXTM3U
@@ -150,7 +179,7 @@ struct HLSOriginRelayAddressingTests {
         // engine has.
         let relay = HLSOriginRelay()
         let origin = URL(string: "https://media.example.com/hls/master.m3u8")!
-        relay.admit(origin)
+        relay.grantCredentials(to: origin)
 
         let master = """
             #EXTM3U
@@ -178,7 +207,7 @@ struct HLSOriginRelayAddressingTests {
         // fetch to time out. Nothing here waits on a name resolving, and the three
         // differ only by port, which the allow list treats as part of the origin.
         let origin = URL(string: "https://127.0.0.1:9/hls/media.m3u8")!
-        relay.admit(origin)
+        relay.grantCredentials(to: origin)
 
         _ = relay.rewritePlaylist(
             "#EXTM3U\n#EXTINF:6.0,\nhttps://127.0.0.1:10/seg1.ts\n", relativeTo: origin,
@@ -200,7 +229,7 @@ struct HLSOriginRelayAddressingTests {
         try server.start()
         defer { server.stop(); relay.stop() }
         let origin = URL(string: "https://127.0.0.1:9/hls/media.m3u8")!
-        relay.admit(origin)
+        relay.grantCredentials(to: origin)
 
         let stranger = try #require(relay.localURL(
             for: origin, port: server.port, token: String(repeating: "cd", count: 16)))
@@ -307,10 +336,10 @@ struct HLSOriginRelayAddressingTests {
         // refusal the reader and the subtitle prefetcher would have been metered by.
         //
         // Read off the counter and the learned limit rather than `isPaced`. The quiet ladder
-        // `isPaced` reports is switched off process-wide by `quietPeriodCapForTesting`, which two
-        // other suites set in their init and never restore, so in a full run this suite's answer
-        // would be decided by whether one of them happened to have started. The origin's port is
-        // this test's own, which is what keeps the counter this test's own.
+        // `isPaced` reports is switched off process-wide while two other suites hold a
+        // `pinQuietPeriodCapForTesting` pin, and suites run in parallel, so this suite's answer would
+        // be decided by whether one of them happened to be running. The origin's port is this test's
+        // own, which is what keeps the counter this test's own.
         let snapshot = try #require(OriginRequestBudget.shared.snapshot(for: origin))
         #expect(snapshot.refusals == 1, "a 429 through the relay was charged \(snapshot.refusals) times")
         #expect(snapshot.limit == 1, "the refusal did not bring the origin's concurrency down")

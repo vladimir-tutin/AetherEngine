@@ -2,12 +2,15 @@ import Testing
 import Foundation
 @testable import AetherEngine
 
+// AE#958: a refill at a held frontier asks `AVIOReader.rangeCheckBytes` early to check the origin,
+// so the origin below keys on the request the reader actually sends, `firstRange - rangeCheckBytes`.
+
 /// #220: the reader used to ask for `bytes=X-`, the whole rest of the file, and then regulate
 /// the resulting flow by suspending the URLSession task. `suspend()` is advisory, so on a link
 /// that never saturates the socket the transport keeps delivering and the window grows without
 /// bound. Asking for a fixed amount at a time makes the overshoot impossible rather than caught:
 /// the origin cannot send more than was requested.
-@Suite("Bounded persistent ranges (#220)")
+@Suite("Bounded persistent ranges (#220)", .offCooperativePool, .timeLimit(.minutes(3)))
 struct Issue220BoundedRangeTests {
 
     private func makeReader(_ server: ThrottledOriginServer) -> AVIOReader {
@@ -23,13 +26,11 @@ struct Issue220BoundedRangeTests {
     /// exists to catch also landed too late to be seen. Quiescence is the state the assertions
     /// actually want, and it is reachable without a fixed sleep.
     private func waitForOriginToSettle(_ server: ThrottledOriginServer,
-                                       quietFor: TimeInterval = 0.2,
-                                       cap: TimeInterval = 5) async {
-        let deadline = Date().addingTimeInterval(cap)
+                                       quietFor: TimeInterval = 0.2) async throws {
         var last = server.rangeRequestCount
         var quietSince = Date()
-        while Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
+        while true {
+            try await Task.sleep(nanoseconds: 20_000_000)
             let now = server.rangeRequestCount
             if now != last {
                 last = now
@@ -75,7 +76,7 @@ struct Issue220BoundedRangeTests {
     /// the window legitimately opens the next range AT the frontier. A count cannot tell that
     /// apart from a re-fetch: this asserted two requests and saw three on a loaded CI runner,
     /// where the third was `bytes=524288-34078719`, the refill doing its job.
-    @Test("a completed range is read out of the window, not fetched again")
+    @Test("a completed range is read out of the window, not fetched again", .timeLimit(.minutes(3)))
     func completedRangeIsNotRefetched() async throws {
         let server = try #require(ThrottledOriginServer(totalSize: 512 * 1024 * 1024))
         defer { server.stop() }
@@ -91,9 +92,7 @@ struct Issue220BoundedRangeTests {
         defer { buf.deallocate() }
         _ = reader.read(into: buf, size: 64 * 1024)
         // Let the bounded range finish and its completion callback clear activeTask.
-        for _ in 0..<100 where reader.hasLiveConnectionForTesting {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await waitFor { !reader.hasLiveConnectionForTesting }
 
         // Still inside the delivered range, so the bytes come out of the window.
         #expect(reader.read(into: buf, size: 64 * 1024) == 64 * 1024)
@@ -101,8 +100,8 @@ struct Issue220BoundedRangeTests {
         // The defect reconnected at the READ position, so it asked again for a byte inside the
         // range already in hand. Nothing may do that: the opening request is the only one allowed
         // to touch [0, firstRange), and the refill starts at firstRange exactly.
-        await waitForOriginToSettle(server)
-        let refetches = server.requestedRanges.filter { $0.start > 0 && $0.start < firstRange }
+        try await waitForOriginToSettle(server)
+        let refetches = server.requestedRanges.filter { $0.start > 0 && $0.start < (firstRange - Int64(AVIOReader.rangeCheckBytes)) }
         #expect(refetches.isEmpty,
                 "a completed range was re-fetched instead of read: \(server.requestedRanges)")
         #expect(server.requestedRanges.filter { $0.start == 0 }.count == 1,
@@ -127,13 +126,14 @@ struct Issue220BoundedRangeTests {
         // Baseline only counts as a baseline once the open's own requests have all landed; the
         // speculative tail fetch is issued concurrently and would otherwise arrive afterwards and
         // read as a connection this EOF read opened.
-        await waitForOriginToSettle(server)
-        let requestsBefore = server.rangeRequestCount
+        try await waitForOriginToSettle(server)
 
         #expect(reader.seek(offset: size, whence: SEEK_SET) == size)
         #expect(reader.read(into: buf, size: 4096) == FFmpegErr.eof)
-        await waitForOriginToSettle(server)
-        #expect(server.rangeRequestCount == requestsBefore,
+        try await waitForOriginToSettle(server)
+        // On the ranges, not the count: under load the open's speculative tail fetch can land after
+        // the settle window, and it is not a connection for the EOF read. That one asks for `size-`.
+        #expect(server.requestedRanges.allSatisfy { $0.start < size },
                 "a read at EOF opened a connection: \(server.requestedRanges)")
     }
 

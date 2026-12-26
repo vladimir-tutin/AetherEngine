@@ -49,12 +49,58 @@ enum HDR10PlusMetadataScan {
         let bytes = UnsafeBufferPointer(start: data, count: size)
         switch codecID {
         case AV_CODEC_ID_H264, AV_CODEC_ID_HEVC:
-            return scanNALs(bytes, codecID: codecID, framing: framing)
+            return scanNALs(bytes, codecID: codecID, framing: framing, payload: validT35)
         case AV_CODEC_ID_AV1:
             return scanOBUs(bytes)
         default:
             return false
         }
+    }
+
+    /// The packet's ST 2094-40 message in the shape `kCMSampleAttachmentKey_HDR10PlusPerFrameData`
+    /// documents: the registered T.35 bytes from `itu_t_t35_country_code` (0xB5) on. The VideoToolbox
+    /// route decodes into a pixel buffer and builds the display layer's sample buffer itself, so the
+    /// per-frame metadata reaches the layer only through this attachment. H.264 / HEVC SEI and
+    /// Matroska's packet side data; the first message the full validation accepts wins.
+    static func coreMediaPayload(
+        _ packet: UnsafePointer<AVPacket>, codecID: AVCodecID, framing: VideoNALFraming
+    ) -> Data? {
+        var sideDataSize = 0
+        if let sideData = av_packet_get_side_data(packet, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, &sideDataSize),
+           validSideData(sideData, size: sideDataSize) {
+            var allocationSize = 0
+            guard let metadata = av_dynamic_hdr_plus_alloc(&allocationSize) else { return nil }
+            defer { av_free(metadata) }
+            memcpy(metadata, sideData, allocationSize)
+            return coreMediaPayload(metadata)
+        }
+        guard codecID == AV_CODEC_ID_H264 || codecID == AV_CODEC_ID_HEVC,
+              let data = packet.pointee.data, packet.pointee.size > 0,
+              mayContainT35Header(data, size: Int(packet.pointee.size)) else { return nil }
+        var payload: Data?
+        _ = scanNALs(
+            UnsafeBufferPointer(start: data, count: Int(packet.pointee.size)),
+            codecID: codecID, framing: framing
+        ) { bytes, size in
+            guard validT35(bytes, size) else { return false }
+            if payload == nil { payload = Data(bytes: bytes, count: size) }
+            return true
+        }
+        return payload
+    }
+
+    /// `av_dynamic_hdr_plus_to_t35` writes the message from the application version on, without the
+    /// six header bytes Core Media's attachment has to start with, so they go back in front here.
+    static func coreMediaPayload(_ metadata: UnsafePointer<AVDynamicHDRPlus>) -> Data? {
+        var buffer: UnsafeMutablePointer<UInt8>?
+        var size = 0
+        guard av_dynamic_hdr_plus_to_t35(metadata, &buffer, &size) >= 0, let buffer, size > 0 else {
+            return nil
+        }
+        defer { av_free(buffer) }
+        var payload = Data(t35Header)
+        payload.append(buffer, count: size)
+        return payload
     }
 
     /// Audit BIT-4: exact prefilter. The playback scan runs on every video packet until its first hit,
@@ -71,9 +117,11 @@ enum HDR10PlusMetadataScan {
     /// A walk that runs into malformed framing stops and reports what it had already VALIDATED, rather
     /// than discarding it. Only `validT35` ever sets the answer, so an aborted walk cannot invent one;
     /// abandoning a confirmed payload because a later NAL in the same packet is malformed would be a
-    /// false negative on the one carriage this scan exists to find.
-    private static func scanNALs(
-        _ bytes: UnsafeBufferPointer<UInt8>, codecID: AVCodecID, framing: VideoNALFraming
+    /// false negative on the one carriage this scan exists to find. `payload` validates one registered
+    /// T.35 message (its bytes start at the country code), so HDR Vivid shares this walk.
+    static func scanNALs(
+        _ bytes: UnsafeBufferPointer<UInt8>, codecID: AVCodecID, framing: VideoNALFraming,
+        payload: (UnsafePointer<UInt8>, Int) -> Bool
     ) -> Bool {
         var found = false
         func visit(_ start: Int, _ end: Int) -> Bool {
@@ -90,7 +138,7 @@ enum HDR10PlusMetadataScan {
             }
             guard isSEI else { return true }
             guard let rbsp = unescape(bytes, start: start + headerSize, end: end),
-                  let carriesMetadata = scanSEI(rbsp) else { return false }
+                  let carriesMetadata = scanSEI(rbsp, payload: payload) else { return false }
             found = found || carriesMetadata
             return true
         }
@@ -109,23 +157,16 @@ enum HDR10PlusMetadataScan {
                 offset += count
             }
         case .annexB:
-            var nalStart: Int?
-            var zeros = 0
-            for index in bytes.indices {
-                let byte = bytes[index]
-                if byte == 1, zeros >= 2 {
-                    let end = index - zeros
-                    if let start = nalStart {
-                        guard visit(start, end) else { return found }
-                        if found { return true }
-                    } else if end != 0 {
-                        return found
-                    }
-                    nalStart = index + 1
-                }
-                zeros = byte == 0 ? zeros + 1 : 0
+            let ranges = bytes.baseAddress.map { base in
+                AnnexB.nalRanges(UnsafeRawBufferPointer(start: base, count: bytes.count))
+            } ?? []
+            guard let first = ranges.first else { return found }
+            // Bytes in front of the first start code must be padding: anything else is not an Annex-B unit.
+            for index in 0..<(first.lowerBound - 3) where bytes[index] != 0 { return found }
+            for range in ranges {
+                guard visit(range.lowerBound, range.upperBound) else { return found }
+                if found { return true }
             }
-            guard let start = nalStart, visit(start, bytes.count - zeros) else { return found }
         }
         return found
     }
@@ -155,7 +196,7 @@ enum HDR10PlusMetadataScan {
     /// Nil denotes malformed SEI framing; false is a well-formed SEI without HDR10+. A message this
     /// walk has already VALIDATED outranks framing it cannot finish reading, so nil is only ever the
     /// answer when nothing was confirmed.
-    private static func scanSEI(_ bytes: [UInt8]) -> Bool? {
+    private static func scanSEI(_ bytes: [UInt8], payload: (UnsafePointer<UInt8>, Int) -> Bool) -> Bool? {
         var offset = 0
         var found = false
         func extendedValue() -> Int? {
@@ -176,7 +217,7 @@ enum HDR10PlusMetadataScan {
                   size <= bytes.count - offset else { return found ? true : nil }
             if type == 4 {
                 let valid = bytes.withUnsafeBufferPointer {
-                    validT35($0.baseAddress! + offset, size: size)
+                    payload($0.baseAddress! + offset, size)
                 }
                 found = found || valid
             }
@@ -217,7 +258,7 @@ enum HDR10PlusMetadataScan {
                     var trailing = end
                     while trailing > offset, bytes[trailing - 1] == 0 { trailing -= 1 }
                     guard trailing > offset, bytes[trailing - 1] == 0x80 else { return found }
-                    found = validT35(bytes.baseAddress! + offset, size: trailing - offset - 1) || found
+                    found = validT35(bytes.baseAddress! + offset, trailing - offset - 1) || found
                 }
             }
             offset = end
@@ -244,7 +285,7 @@ enum HDR10PlusMetadataScan {
 
     // MARK: - Complete ST 2094-40 validation
 
-    private static func validT35(_ bytes: UnsafePointer<UInt8>, size: Int) -> Bool {
+    static func validT35(_ bytes: UnsafePointer<UInt8>, _ size: Int) -> Bool {
         guard size > t35Header.count, size - t35Header.count <= Int(AV_HDR_PLUS_MAX_PAYLOAD_SIZE),
               t35Header.indices.allSatisfy({ bytes[$0] == t35Header[$0] }),
               let metadata = av_dynamic_hdr_plus_alloc(nil) else { return false }

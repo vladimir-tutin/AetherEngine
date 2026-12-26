@@ -7,18 +7,21 @@ import Foundation
 import Testing
 @testable import AetherEngine
 
-@Suite("Software-path escalation (AE#561)")
+// Serialized: several tests park a load's reader on a cooperative-pool thread until the test
+// releases it, and the release itself needs a pool thread (see BackgroundDecisionWaitsForLoadTests).
+@Suite("Software-path escalation (AE#561)", .serialized)
 struct SoftwarePathEscalationTests {
 
     private static func availability(
         escalated: Bool = false,
         path: DecodePath = .automatic,
         remoteHLS: Bool = false,
-        hostAllows: Bool = true
+        hostAllows: Bool = true,
+        finitePlaylist: Bool = false
     ) -> SoftwarePathEscalation.Availability {
         SoftwarePathEscalation.Availability(
             alreadyEscalated: escalated, preferredDecodePath: path, nativeRemoteHLS: remoteHLS,
-            hostAllowsEscalation: hostAllows)
+            hostAllowsEscalation: hostAllows, finitePlaylist: finitePlaylist)
     }
 
     private static let mediaFailure = SoftwarePathEscalation.Request(
@@ -43,6 +46,23 @@ struct SoftwarePathEscalationTests {
             errorDomain: nil, availability: Self.availability()))
     }
 
+    /// Audit LOAD-204: a non-seekable custom live source refuses every rebuild, so the rung is not on offer.
+    @Test("A session whose rebuild is always refused is not offered the software path")
+    func rebuildImpossibleIsNotOffered() {
+        var availability = Self.availability()
+        availability.rebuildPossible = false
+        #expect(!SoftwarePathEscalation.shouldEscalate(
+            errorDomain: SoftwarePathEscalation.liveJoinErrorDomain, availability: availability))
+    }
+
+    /// Audit LOAD-202: a software rebuild shows the track the host resolved, not the nil request.
+    @Test("A software reload shows the host's resolved audio index")
+    func softwareReloadAudioIndexPrefersHost() {
+        #expect(AetherEngine.softwareReloadAudioIndex(hostIndex: 3, requested: nil) == 3)
+        #expect(AetherEngine.softwareReloadAudioIndex(hostIndex: -1, requested: 2) == 2)
+        #expect(AetherEngine.softwareReloadAudioIndex(hostIndex: -1, requested: nil) == nil)
+    }
+
     @Test("The session spends its escalation once")
     func onlyOnce() {
         #expect(!SoftwarePathEscalation.shouldEscalate(
@@ -55,12 +75,24 @@ struct SoftwarePathEscalationTests {
             errorDomain: "CoreMediaErrorDomain", availability: Self.availability(path: .software)))
     }
 
-    /// The bypass has no local muxer and the engine decodes nothing on it, so #461 ignores the
-    /// option there; escalating would spend a rebuild to arrive where it started.
-    @Test("The remote-HLS bypass is not escalated")
+    /// A live bypass has its own reroutes onto the live ingest; escalating it would spend a rebuild
+    /// to arrive where it started.
+    @Test("A live remote-HLS bypass is not escalated")
     func remoteHLSIsRefused() {
         #expect(!SoftwarePathEscalation.shouldEscalate(
             errorDomain: "CoreMediaErrorDomain", availability: Self.availability(remoteHLS: true)))
+    }
+
+    /// AE#990: a finite playlist AVPlayer refuses on its media (`CoreMediaErrorDomain 1718449215` on
+    /// the reporter's H.264 archive) is rebuilt with `.software`, which the TS ingest serves.
+    @Test("A finite remote-HLS bypass escalates a media failure, and only a media failure")
+    func finiteRemoteHLSEscalates() {
+        let finite = Self.availability(remoteHLS: true, finitePlaylist: true)
+        #expect(SoftwarePathEscalation.shouldEscalate(errorDomain: "CoreMediaErrorDomain", availability: finite))
+        #expect(!SoftwarePathEscalation.shouldEscalate(errorDomain: NSURLErrorDomain, availability: finite))
+        #expect(!SoftwarePathEscalation.shouldEscalate(
+            errorDomain: "CoreMediaErrorDomain",
+            availability: Self.availability(remoteHLS: true, hostAllows: false, finitePlaylist: true)))
     }
 
     @Test("No answer from the engine is never a reason to swallow a failure")
@@ -81,18 +113,19 @@ struct SoftwarePathEscalationTests {
     /// Audit CORE-1: the rebuild is a full load(), and a stop() landing inside it unwinds that load
     /// with a CancellationError. The escalation read every throw as "the software path cannot serve
     /// this session" and published `.error` onto an engine the viewer had already left.
-    @Test("A rebuild superseded by stop() leaves the engine idle, not in error", .timeLimit(.minutes(2)))
+    @Test("A rebuild superseded by stop() leaves the engine idle, not in error", .timeLimit(.minutes(3)))
     @MainActor
     func supersededRebuildIsSilent() async throws {
         let origin = try ProbeHTTPTestOrigin(data: ProbeTestFixtures.hdr10Plus(), stage: .headers)
         defer { origin.stop() }
         let engine = try AetherEngine()
-        engine.loadedURL = try #require(URL(string: "http://127.0.0.1:\(origin.port)/source.mkv"))
+        engine.loadedURL = URL(string: "http://127.0.0.1:\(origin.port)/source.mkv")
 
         let escalation = Task { @MainActor in
             await engine.escalateToSoftwarePath(SoftwarePathEscalation.Request(
                 domain: SoftwarePathEscalation.mediaErrorDomain, code: 0,
-                message: "item death at a frozen position", positionSeconds: 0))
+                message: "item death at a frozen position", positionSeconds: 0),
+                expectedGeneration: engine.loadGeneration)
         }
         // The rebuild's probe is parked on the origin, so the stop lands inside the load.
         try await waitFor { origin.blocked.entered }
@@ -132,7 +165,7 @@ struct SoftwarePathEscalationTests {
         let sub = engine.softwarePathEscalations.sink { events.append($0) }
         defer { sub.cancel() }
 
-        await engine.escalateToSoftwarePath(Self.mediaFailure)
+        await engine.escalateToSoftwarePath(Self.mediaFailure, expectedGeneration: engine.loadGeneration)
 
         #expect(events.isEmpty)
         #expect(!engine.softwarePathEscalationBudget.isSpent)
@@ -141,18 +174,23 @@ struct SoftwarePathEscalationTests {
 
     /// The ask's second form. Measured by the reporter: a host that heard only `videoRoute` could not
     /// tell the rescue from a routing decision.
-    @Test("A taken rung publishes the failure it absorbed", .timeLimit(.minutes(2)))
+    @Test("A taken rung publishes the failure it absorbed, at the position the rebuild resumes", .timeLimit(.minutes(3)))
     @MainActor
     func takenRungIsPublished() async throws {
         let origin = try ProbeHTTPTestOrigin(data: ProbeTestFixtures.hdr10Plus(), stage: .headers)
         defer { origin.stop() }
         let engine = try AetherEngine()
-        engine.loadedURL = try #require(URL(string: "http://127.0.0.1:\(origin.port)/source.mkv"))
+        engine.loadedURL = URL(string: "http://127.0.0.1:\(origin.port)/source.mkv")
+        // AE#629 round 3, measured by the reporter: a mount raised by a load() of the host's own was
+        // refused while AVPlayer's clock read 12.00 s, the start of the segment under the 15.90 s the
+        // load was handed. The rebuild resumed at 15.90 s and the event said 12.00 s.
+        engine.state = .loading
+        engine.positionUnderReconstruction = 15.9
         var events: [SoftwarePathEscalationEvent] = []
         let sub = engine.softwarePathEscalations.sink { events.append($0) }
         defer { sub.cancel() }
 
-        let escalation = Task { @MainActor in await engine.escalateToSoftwarePath(Self.mediaFailure) }
+        let escalation = Task { @MainActor in await engine.escalateToSoftwarePath(Self.mediaFailure, expectedGeneration: engine.loadGeneration) }
         try await waitFor { origin.blocked.entered }
         engine.stop()
         origin.stop()
@@ -162,8 +200,29 @@ struct SoftwarePathEscalationTests {
             absorbedFailure: PlaybackErrorInfo(
                 kind: .nativeItemFailed, message: "item death at a frozen position",
                 underlyingDomain: "CoreMediaErrorDomain", underlyingCode: -19602),
-            positionSeconds: 12,
+            positionSeconds: 15.9,
             duringStartup: false)])
+    }
+
+    /// Reported as a code reading on AE#629: a rebuild whose load failed after its teardown had
+    /// already published that failure, and the rung then published the absorbed one on top, so the
+    /// host saw two `.error`s for one failure and the second contradicted what `load()` threw.
+    @Test("A rebuild that fails after its teardown surfaces one failure, its own", .timeLimit(.minutes(3)))
+    @MainActor
+    func failedRebuildSurfacesOnce() async throws {
+        let engine = try AetherEngine()
+        // A port nothing listens on: the rebuild tears the session down and its open is refused.
+        engine.loadedURL = URL(string: "http://127.0.0.1:9/source.mkv")
+        var errors: [PlaybackErrorInfo?] = []
+        let sub = engine.$state.sink { state in
+            if case .error = state { errors.append(engine.errorInfo) }
+        }
+        defer { sub.cancel() }
+
+        await engine.escalateToSoftwarePath(Self.mediaFailure, expectedGeneration: engine.loadGeneration)
+
+        #expect(errors.count == 1)
+        #expect(errors.first??.kind != .nativeItemFailed)
     }
 
     /// A custom source whose first read parks until the engine cancels it: a load that cannot finish
@@ -191,7 +250,7 @@ struct SoftwarePathEscalationTests {
     /// CancellationError as a load the host superseded itself, and the reporter's host read it as a
     /// failed load and stopped the rebuilt session. It now follows the rebuild and returns when the
     /// rebuild does; before this change the same load threw at once.
-    @Test("A load followed across a takeover returns when the rebuild comes back", .timeLimit(.minutes(2)))
+    @Test("A load followed across a takeover returns when the rebuild comes back", .timeLimit(.minutes(3)))
     @MainActor
     func followedLoadReturnsOnRebuild() async throws {
         let engine = try AetherEngine()
@@ -226,7 +285,7 @@ struct SoftwarePathEscalationTests {
     /// owned the session, so the waiting load is still the host's and a host stop() ends it with the
     /// CancellationError it always threw. Here the refusal is `customSourceNotSeekable`, because the
     /// probe that would establish seekability is the one still parked.
-    @Test("A rebuild refused before its teardown leaves the waiting load to the host", .timeLimit(.minutes(2)))
+    @Test("A rebuild refused before its teardown leaves the waiting load to the host", .timeLimit(.minutes(3)))
     @MainActor
     func refusedRebuildTakesNothingOver() async throws {
         let engine = try AetherEngine()
@@ -241,7 +300,7 @@ struct SoftwarePathEscalationTests {
         }
         try await waitFor { reader.entered }
 
-        await engine.escalateToSoftwarePath(Self.mediaFailure)
+        await engine.escalateToSoftwarePath(Self.mediaFailure, expectedGeneration: engine.loadGeneration)
         #expect(events.map(\.duringStartup) == [true])
         #expect(engine.softwarePathTakeover == nil)
         #expect(engine.softwarePathTakeoverArm == nil)

@@ -6,8 +6,7 @@ import Testing
 /// the access token in that same query, and `EngineLog` emits with `.public` privacy into OSLog plus
 /// whatever handler the host installed, so an unredacted line is a live credential in a Console.app
 /// capture, a sysdiagnose, and every in-app log a host builds on the handler.
-/// Serialized: `EngineLog.handler` is process-global, so two of these running at once would
-/// each install over the other and read an empty capture.
+/// Serialized: the secret-registry tests mutate process-global redaction state.
 @Suite("EngineLog credential stripping", .serialized)
 struct LogRedactionTests {
 
@@ -243,7 +242,6 @@ struct LogRedactionTests {
 
     @Test("a registered secret goes wherever it sits, raw or percent-encoded, until unregistered")
     func registeredSecret() {
-        defer { LogRedaction.unregisterAll() }
         #expect(EngineLog.registerSecret("p@ss w0rd"))
         let raw = LogRedaction.redact("[x] http://h:8080/john/p%40ss%20w0rd/123 alt=p@ss w0rd.")
         #expect(raw == "[x] http://h:8080/john/<redacted>/123 alt=<redacted>.")
@@ -253,19 +251,151 @@ struct LogRedactionTests {
 
     @Test("a value too short to match literally is refused")
     func shortSecretRefused() {
-        defer { LogRedaction.unregisterAll() }
         #expect(!EngineLog.registerSecret("abc"))
         #expect(LogRedaction.redact("[x] abc") == "[x] abc")
+    }
+
+    /// Audit SUB-109: `registerSecret` was a set, so the second owner of a value unregistering it
+    /// (logout of one of two profiles sharing a password) unmasked it for the first.
+    @Test("a secret registered twice stays redacted until both registrations are gone")
+    func registrationsAreCounted() {
+        let secret = "sh4redPassw0rd"
+        #expect(EngineLog.registerSecret(secret))
+        #expect(EngineLog.registerSecret(secret))
+        EngineLog.unregisterSecret(secret)
+        #expect(LogRedaction.redact("[x] pw=\(secret)x") == "[x] pw=<redacted>x")
+        EngineLog.unregisterSecret(secret)
+        #expect(LogRedaction.redact("[x] v=\(secret)x") == "[x] v=\(secret)x")
+    }
+
+    // MARK: - Nameless shapes inside a percent-encoded URL (audit SUB-104)
+
+    /// An IPTV proxy or a debrid wrapper carries the upstream URL percent-encoded in its own query.
+    /// The key forms of that were covered by NET-1; the shapes that need no key only matched raw.
+    @Test("a nameless credential inside a percent-encoded URL goes", arguments: [
+        ("url=http://proxy/x?u=http%3A%2F%2Fiptv.example%2Flive%2Falice%2FSECRETpass%2F1234.ts",
+         "url=http://proxy/x?u=http%3A%2F%2Fiptv.example%2Flive%2Falice%2F<redacted>%2F1234.ts"),
+        ("u=http%3A%2F%2Faddon%2FeyJzdG9yZXMiOlsiYSJdLCJjIjoiU0VDUkVUeHl6IiwidCI6InQifQ%2Fmanifest.json",
+         "u=http%3A%2F%2Faddon%2F<redacted>%2Fmanifest.json"),
+        ("u=smb%3A%2F%2Fbob%3ASECRETpw%40nas%2Fshare", "u=smb%3A%2F%2Fbob%3A<redacted>%40nas%2Fshare"),
+        ("http://addon/v1-eyJzdG9yZXMiOlsiYSJdLCJjIjoiU0VDUkVUeHl6IiwidCI6InQifQ/manifest.json",
+         "http://addon/v1-<redacted>/manifest.json"),
+    ])
+    func namelessShapesThroughEscapes(input: String, expected: String) {
+        #expect(LogRedaction.redact(input) == expected)
+    }
+
+    @Test("the same shapes encoded twice go too", arguments: [
+        "http://iptv.example/live/alice/SECRETpass/1234.ts",
+        "http://addon/eyJzdG9yZXMiOlsiYSJdLCJjIjoiU0VDUkVUeHl6IiwidCI6InQifQ/manifest.json",
+        "smb://bob:SECRETpw@nas/share",
+    ])
+    func namelessShapesEncodedTwice(upstream: String) {
+        let once = upstream.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        let twice = once.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        let out = LogRedaction.redact("[NativeAVPlayerHost] #1 load url=https://mfp.example/p?d=\(twice) startPos=nil")
+        for secret in ["SECRETpass", "SECRETpw", "U0VDUkVUeHl6"] { #expect(!out.contains(secret), "\(out)") }
+        #expect(out.contains("<redacted>"))
+        #expect(out.hasSuffix(" startPos=nil"))
+    }
+
+    /// NET-114: `"\(error)"` of a URLError prints the failing URL twice through its userInfo.
+    @Test("an interpolated URLError loses the encoded upstream credential of its failing URL")
+    func urlErrorDescription() {
+        let upstream = "http://iptv/live/alice/SECRETpass/1.ts"
+            .addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        let failing = "http://127.0.0.1:1/live/playlist.m3u8?u=\(upstream)"
+        let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut,
+                            userInfo: [NSURLErrorFailingURLStringErrorKey: failing,
+                                       NSURLErrorFailingURLErrorKey: URL(string: failing)!])
+        let out = LogRedaction.redact("[HLSVODIngest] carriage probe inconclusive: \(error)")
+        #expect(!out.contains("SECRETpass"), "\(out)")
+    }
+
+    @Test("an error summary names the URL error code and host, never the failing URL")
+    func errorSummaryDropsTheURL() throws {
+        let failing = try #require(URL(string: "http://iptv.example:8080/get.php?username=u&password=Pa:ss"))
+        let urlError = URLError(.timedOut, userInfo: [NSURLErrorFailingURLErrorKey: failing,
+                                                      NSURLErrorFailingURLStringErrorKey: failing.absoluteString])
+        let summary = EngineLog.summary(of: urlError)
+        #expect(summary == "NSURLError \(NSURLErrorTimedOut) from iptv.example")
+        #expect(EngineLog.summary(of: HLSIngestError.playlistUnreachable(status: 403))
+                == "playlistUnreachable(403)")
+    }
+
+    @Test("an escape-heavy line with nothing secret in it comes back unchanged", arguments: [
+        "[ffmpeg] Opening 'https://s/Videos/My%20Movie%20(2009)/stream.mkv' for reading",
+        "[x] url=https://s/Shows/Show%20Name/Season%2001/Show%20Name%20-%20S01E01.mkv ok",
+        "[x] path=%2Fmedia%2Flive%2Fchannel1%2Findex.m3u8 ok",
+        "[HLSLocalServer] GET /0123/aether-origin-relay?ref=eW91IGNhbm5vdCByZWFkIHRoaXM_3kJ-qZ HTTP/1.1 fd=9",
+    ])
+    func escapesWithoutSecretsSurvive(line: String) {
+        #expect(LogRedaction.redact(line) == line)
+    }
+
+    // MARK: - Query values that hold a terminator (audit SUB-108)
+
+    @Test("a query password holding : ; , ) or > goes whole", arguments: [":", ";", ",", ")", ">"])
+    func queryPasswordWithPunctuation(mark: String) {
+        let out = LogRedaction.redact("https://h/get.php?username=u&password=SECRET\(mark)tail123&type=m3u")
+        #expect(out == "https://h/get.php?username=u&password=<redacted>&type=m3u")
+    }
+
+    @Test("punctuation that prose puts after a value still ends it")
+    func proseAfterAValue() {
+        #expect(LogRedaction.redact("[x] fetch failed (api_key=abc), retrying")
+                == "[x] fetch failed (api_key=<redacted>), retrying")
+        #expect(LogRedaction.redact("[x] seen <token=abc>") == "[x] seen <token=<redacted>>")
+    }
+
+    // MARK: - Credential names outside Jellyfin and Xtream (audit SUB-109)
+
+    @Test("the other backends' credential names are covered", arguments: [
+        ("Authorization: Bearer SECRETopaque12345", "Authorization: Bearer <redacted>"),
+        ("Authorization: Basic dmluY2VudDpzZWNyZXQxMjM0", "Authorization: Basic <redacted>"),
+        ("Cookie: PHPSESSID=SECRETsess123; other=1", "Cookie: <redacted>"),
+        ("Set-Cookie: session=SECRETsess123; Path=/", "Set-Cookie: <redacted>; Path=/"),
+        ("X-Api-Key: SECRETkey123", "X-Api-Key: <redacted>"),
+        ("https://h/a?api-key=SECRETkey123&x=1", "https://h/a?api-key=<redacted>&x=1"),
+        (#"{"api_key":"SECRETjson123"}"#, #"{"api_key":"<redacted>"}"#),
+        (#"["X-Emby-Token": "SECRETjson123"]"#, #"["X-Emby-Token": "<redacted>"]"#),
+        ("https://h/p.php?user=u&pwd=SECRETkey123", "https://h/p.php?user=u&pwd=<redacted>"),
+        ("https://h/p.php?user=u&passwd=SECRETkey123", "https://h/p.php?user=u&passwd=<redacted>"),
+        ("authToken=SECRETrt123 done", "authToken=<redacted> done"),
+        ("refreshToken=SECRETrt123 done", "refreshToken=<redacted> done"),
+        ("sessionToken=SECRETrt123 done", "sessionToken=<redacted> done"),
+        ("auth_token=SECRETrt123 done", "auth_token=<redacted> done"),
+        ("https://h/a?sessionid=SECRETsid123&session_id=SECRETsid456", "https://h/a?sessionid=<redacted>&session_id=<redacted>"),
+    ])
+    func otherBackendNames(input: String, expected: String) {
+        #expect(LogRedaction.redact(input) == expected)
+    }
+
+    @Test("prose around the new names is left alone", arguments: [
+        "[http] 401 with WWW-Authenticate: Bearer realm=\"fixture\"",
+        "[auth] a bearer token was sent",
+        "[auth] basic auth failed",
+        "[x] X-Playback-Session-Id: 5A0C2D7E-1234",
+        "[x] no cookie was set",
+    ])
+    func proseAroundNewNames(line: String) {
+        #expect(LogRedaction.redact(line) == line)
+    }
+
+    /// Audit OPS-106: aetherctl printed the source URL in its own banner, outside the funnel, so the
+    /// first line of a pasted transcript undid the redaction of every engine line below it.
+    @Test("a line a tool prints itself gets the funnel's redaction")
+    func redactedForATool() {
+        #expect(EngineLog.redacted("aetherctl probe: http://h:8080/live/john/S3cretPass/1.ts?api_key=\(token)")
+                == "aetherctl probe: http://h:8080/live/john/<redacted>/1.ts?api_key=<redacted>")
     }
 
     /// The point of putting this in EngineLog rather than in each host: the handler a host installs
     /// must never see the raw token, whether or not that host scrubs its own log.
     @Test("the host handler receives the redacted line")
     func handlerSeesRedactedLine() {
-        let box = LineBox()
-        let previous = EngineLog.handler
-        EngineLog.handler = { box.append($0) }
-        defer { EngineLog.handler = previous }
+        let box = EngineLogCapture()
+        defer { box.end() }
 
         EngineLog.emit("[test-496a] load url=https://s/v?api_key=\(token)&Static=true", category: .engine)
 
@@ -278,35 +408,69 @@ struct LogRedactionTests {
         #expect(captured.first?.contains("Static=true") == true)
     }
 
+    // MARK: - Remaining credential shapes (audit SUB-205, SUB-206)
+
+    @Test("a camelCase credential name is matched, an identifier without an assignment is not", arguments: [
+        ("apiToken=SECRETab12 done", "apiToken=<redacted> done"),
+        ("userToken: SECRETab12", "userToken: <redacted>"),
+        ("plexToken=SECRETab12&x=1", "plexToken=<redacted>&x=1"),
+        ("dbPassword=SECRETab12 ok", "dbPassword=<redacted> ok"),
+        ("[session] hasToken=true refreshTokenAt=120s", "[session] hasToken=true refreshTokenAt=120s"),
+    ])
+    func camelCaseNames(input: String, expected: String) {
+        #expect(LogRedaction.redact(input) == expected)
+    }
+
+    @Test("every pair of a request Cookie header goes, a Set-Cookie keeps its attributes")
+    func cookieHeaderPairs() {
+        #expect(LogRedaction.redact("Cookie: lang=en; PHPSESSID=SECRETabc") == "Cookie: <redacted>")
+        #expect(LogRedaction.redact("Set-Cookie: session=SECRETabc; Path=/") == "Set-Cookie: <redacted>; Path=/")
+    }
+
+    @Test("a Swift optional and an escaped quote do not leave the tail of the value")
+    func optionalAndEscapedQuote() {
+        #expect(LogRedaction.redact(#"api_key: Optional("SECRETabc")"#) == #"api_key: Optional("<redacted>")"#)
+        #expect(LogRedaction.redact(#"{"password":"ab\"cd","x":1}"#) == #"{"password":"<redacted>","x":1}"#)
+    }
+
+    @Test("a short Basic credential after the Authorization name is redacted, prose is not")
+    func shortBasicCredential() {
+        #expect(LogRedaction.redact("Authorization: Basic dTpwYXNz") == "Authorization: Basic <redacted>")
+        #expect(LogRedaction.redact("falling back to basic realm") == "falling back to basic realm")
+    }
+
+    @Test("a raw @ inside the password stays inside the redacted span")
+    func atSignInPassword() {
+        #expect(LogRedaction.redact("smb://user:p@ss@host/share") == "smb://user:<redacted>@host/share")
+        #expect(LogRedaction.redact("see http://a.test and foo@bar") == "see http://a.test and foo@bar")
+    }
+
+    /// The scan used to start at every `e` after a `-` and run to the end of the line, quadratic on
+    /// `e-e-e-...`. The JSON prefilter rejects those starts before any scan; checked directly, since a
+    /// wall-clock bound flaked under the parallel suite.
+    @Test("a long run of e- starts is rejected before any scan")
+    func repeatedEncodedStarts() {
+        let run = Array(("https://h/" + String(repeating: "e-", count: 32 * 1024)).utf8)
+        let starts = run.indices.filter { run[$0] == UInt8(ascii: "e") }
+        #expect(starts.allSatisfy { !LogRedaction.startsLikeJSON(run, at: $0) })
+        #expect(LogRedaction.startsLikeJSON(Array("eyJzdG9y".utf8), at: 0))
+        let line = String(decoding: run, as: UTF8.self)
+        #expect(LogRedaction.redact(line) == line)
+        let blob = "http://addon/v1-eyJzdG9yZXMiOlsiYSJdLCJjIjoiU0VDUkVUeHl6IiwidCI6InQifQ/manifest.json"
+        #expect(!LogRedaction.redact(blob).contains("eyJzdG9yZXM"))
+    }
+
     /// `.verbose` never reaches the handler; it still goes to OSLog, which is why redaction sits on the
     /// shared funnel and not on the `.info` branch alone.
     @Test("a verbose line is withheld from the handler")
     func verboseSkipsTheHandler() {
-        let box = LineBox()
-        let previous = EngineLog.handler
-        EngineLog.handler = { box.append($0) }
-        defer { EngineLog.handler = previous }
+        let box = EngineLogCapture()
+        defer { box.end() }
 
         EngineLog.emit("[test-496b] per-segment trace api_key=\(token)", category: .session, level: .verbose)
 
         // #496: same singleton, same rule. The bare `box.lines.isEmpty` failed a full run once on
         // an unrelated AVIOReader line from a parallel suite, which says nothing about `.verbose`.
         #expect(box.lines.filter { $0.contains("[test-496b]") }.isEmpty)
-    }
-
-    /// The handler is called on whatever thread emitted, so the capture needs its own lock.
-    private final class LineBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var storage: [String] = []
-
-        func append(_ line: String) {
-            lock.lock(); defer { lock.unlock() }
-            storage.append(line)
-        }
-
-        var lines: [String] {
-            lock.lock(); defer { lock.unlock() }
-            return storage
-        }
     }
 }

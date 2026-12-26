@@ -18,6 +18,32 @@ struct SubtitleFrameCompositorTests {
         #expect(SubtitleFrameCompositor.activeCues(in: cues, at: 12.0).isEmpty)
     }
 
+    @Test("software PiP delay and advance use media time for both subtitle channels")
+    func adjustedCueWindow() {
+        let cues = [cue(1, 10, 12), cue(2, 10, 11), cue(3, 12, 14)]
+        #expect(SubtitleFrameCompositor.activeCues(in: cues, at: 10.5, delaySeconds: 1.5).isEmpty)
+        #expect(SubtitleFrameCompositor.activeCues(in: cues, at: 11.5, delaySeconds: 1.5).map(\.id) == [1, 2])
+        #expect(SubtitleFrameCompositor.activeCues(in: cues, at: 13.5, delaySeconds: 1.5).map(\.id) == [3])
+        #expect(SubtitleFrameCompositor.activeCues(in: cues, at: 8.5, delaySeconds: -1.5).map(\.id) == [1, 2])
+        #expect(SubtitleFrameCompositor.activeCues(in: cues, at: .nan).isEmpty)
+        #expect(SubtitleFrameCompositor.activeCues(in: cues, at: 11, delaySeconds: .infinity).isEmpty)
+    }
+
+    @MainActor
+    @Test("software subtitle preference survives PiP transitions and rejects invalid values")
+    func delayPreference() throws {
+        let engine = try AetherEngine()
+        engine.setSoftwareSubtitleDelay(1.5)
+        engine.pictureInPictureActive = true
+        engine.pictureInPictureActive = false
+        engine.setSoftwareSubtitleDelay(.nan)
+        #expect(engine.softwareSubtitleDelaySeconds == 1.5)
+        engine.setSoftwareSubtitleDelay(-0.5)
+        #expect(engine.softwareSubtitleDelaySeconds == -0.5)
+        engine.stop()
+        #expect(engine.softwareSubtitleDelaySeconds == -0.5)
+    }
+
     @Test("text layout scales with frame height and keeps a safe bottom margin")
     func textLayoutScales() {
         let layout = SubtitleFrameCompositor.textLayout(frameWidth: 1920, frameHeight: 1080)
@@ -70,11 +96,11 @@ struct SubtitleFrameCompositorTests {
         CVPixelBufferUnlockBaseAddress(buffer, [])
 
         // Disabled: passthrough must be the same instance.
-        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: false)
+        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: false, delaySeconds: 0)
         #expect(compositor.composite(buffer, ptsSeconds: 5) === buffer)
 
         // Enabled with an active cue: output keeps the format and the bottom region gains bright pixels.
-        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: true)
+        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: true, delaySeconds: 0)
         let out = compositor.composite(buffer, ptsSeconds: 5)
         #expect(CVPixelBufferGetPixelFormatType(out) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         #expect(out !== buffer)
@@ -95,6 +121,59 @@ struct SubtitleFrameCompositorTests {
         #expect(compositor.composite(buffer, ptsSeconds: 20) === buffer)
     }
 
+    @Test("rendered PiP frames apply timing changes without a cue or transport update")
+    func compositeAppliesDelay() throws {
+        let compositor = SubtitleFrameCompositor()
+        let buffer = try blackFrame(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        let cues = [cue(1, 10, 12)]
+        compositor.update(cues: cues, enabled: true, delaySeconds: 1.5)
+        #expect(compositor.composite(buffer, ptsSeconds: 10.5) === buffer)
+        #expect(compositor.composite(buffer, ptsSeconds: 11.5) !== buffer)
+        #expect(compositor.composite(buffer, ptsSeconds: 13.5) === buffer)
+        compositor.update(cues: cues, enabled: true, delaySeconds: -1.5)
+        #expect(compositor.composite(buffer, ptsSeconds: 8.5) !== buffer)
+        compositor.update(cues: cues, enabled: false, delaySeconds: -1.5)
+        #expect(compositor.composite(buffer, ptsSeconds: 8.5) === buffer)
+    }
+
+    /// Audit GPU-205: cue ids are unique only inside one cue list. Sidecar tracks number from 0, and the
+    /// compositor gets primary and secondary cues as one list, so the overlay cached for one cue was served
+    /// for another with the same id. It was also drawn at the size of the frame that built it.
+    @Test("a cached overlay is redrawn for another track's cue with the same id, and for another frame size")
+    func overlayCacheKeysOnTheCueAndTheFrame() throws {
+        let compositor = SubtitleFrameCompositor(styleProvider: { .standard }, observesSystemStyle: false)
+        let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let frame = try blackFrame(format)
+        compositor.update(cues: [SubtitleCue(id: 0, startTime: 0, endTime: 10, body: .text("Hello"))],
+                          enabled: true, delaySeconds: 0)
+        _ = compositor.composite(frame, ptsSeconds: 1)
+        _ = compositor.composite(frame, ptsSeconds: 2)
+        #expect(compositor.overlaysRendered == 1, "the same cue on the same frame size is a cache hit")
+
+        // Another sidecar track: its first cue is id 0 too, at the same time, in another language.
+        compositor.update(cues: [SubtitleCue(id: 0, startTime: 0, endTime: 10, body: .text("Hallo"))],
+                          enabled: true, delaySeconds: 0)
+        _ = compositor.composite(frame, ptsSeconds: 3)
+        #expect(compositor.overlaysRendered == 2)
+
+        // A primary and a secondary cue that share an id, one after the other.
+        compositor.update(cues: [SubtitleCue(id: 4, startTime: 0, endTime: 5, body: .text("primary")),
+                                 SubtitleCue(id: 4, startTime: 5, endTime: 10, body: .text("secondary"))],
+                          enabled: true, delaySeconds: 0)
+        _ = compositor.composite(frame, ptsSeconds: 4)
+        _ = compositor.composite(frame, ptsSeconds: 6)
+        #expect(compositor.overlaysRendered == 4)
+
+        // The upscaler's output size changed (a rung dropped) while the cue is up.
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+        CVPixelBufferCreate(kCFAllocatorDefault, 1280, 720, format, attrs as CFDictionary, &pb)
+        let larger = try #require(pb)
+        let out = compositor.composite(larger, ptsSeconds: 7)
+        #expect(compositor.overlaysRendered == 5)
+        #expect(CVPixelBufferGetWidth(out) == 1280)
+    }
+
     private func blackFrame(_ format: OSType) throws -> CVPixelBuffer {
         var pb: CVPixelBuffer?
         let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
@@ -112,7 +191,7 @@ struct SubtitleFrameCompositorTests {
     @Test("a composited frame keeps the source's pixel aspect ratio and colour tags")
     func compositedFrameKeepsSourceAttachments() throws {
         let compositor = SubtitleFrameCompositor()
-        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: true)
+        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: true, delaySeconds: 0)
 
         let hdr = try blackFrame(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
         let aspect: NSDictionary = [
@@ -143,7 +222,7 @@ struct SubtitleFrameCompositorTests {
     @Test("a recycled output buffer does not keep an earlier source's pixel aspect ratio")
     func recycledBufferDropsStaleAspect() throws {
         let compositor = SubtitleFrameCompositor()
-        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: true)
+        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: true, delaySeconds: 0)
         let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
         let anamorphic = try blackFrame(format)
@@ -161,6 +240,41 @@ struct SubtitleFrameCompositorTests {
             #expect(attachment(out, kCVImageBufferPixelAspectRatioKey) == nil)
         }
     }
+
+    #if DualLayerDolbyVision
+    /// The Profile 7 FEL route hands the renderer composed P010 frames carrying the Dolby Vision RPU
+    /// and compatibility ID. In PiP with a cue up, the frame the layer receives is the compositor's
+    /// copy: it has to carry the source frame's attachments (the CFString "1" among them, which the
+    /// render server parses with `CFStringGetIntValue`) and must not inherit a previous frame's RPU
+    /// from the recycled pool buffer, which is the stale-trims failure the design doc describes.
+    @Test("a composited Dolby Vision frame carries its own RPU attachments and a recycled buffer drops stale ones")
+    func compositedFrameCarriesDolbyVisionAttachments() throws {
+        let compositor = SubtitleFrameCompositor()
+        compositor.update(cues: [SubtitleCue(id: 1, startTime: 0, endTime: 10, body: .text("HELLO"))], enabled: true, delaySeconds: 0)
+        let format = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+
+        let rpuNAL: [UInt8] = [0x7C, 0x01, 0x19, 0x08, 0x42, 0xA5, 0x80]
+        let dv = try blackFrame(format)
+        DoviDisplayMetadata.attach(rpuNAL: rpuNAL, to: dv)
+        let sourcePayload = try #require(attachment(dv, DoviDisplayMetadata.rpuDataKey as CFString) as? Data)
+
+        // Several rounds, so the pool hands out a buffer that already held an RPU.
+        for _ in 0..<4 {
+            let out = compositor.composite(dv, ptsSeconds: 5)
+            #expect(out !== dv)
+            #expect(attachment(out, DoviDisplayMetadata.rpuDataKey as CFString) as? Data == sourcePayload)
+            #expect(attachment(out, DoviDisplayMetadata.compatibilityIDKey as CFString) as? String == "1")
+        }
+
+        // A frame with no RPU (a bypass without display metadata) must not pick one up.
+        let plain = try blackFrame(format)
+        for _ in 0..<4 {
+            let out = compositor.composite(plain, ptsSeconds: 5)
+            #expect(attachment(out, DoviDisplayMetadata.rpuDataKey as CFString) == nil)
+            #expect(attachment(out, DoviDisplayMetadata.compatibilityIDKey as CFString) == nil)
+        }
+    }
+    #endif
 
     @Test("an untagged source renders through BT.709")
     func untaggedSourceFallsBackTo709() throws {

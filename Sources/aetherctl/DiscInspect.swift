@@ -8,7 +8,7 @@ import AetherEngine
 /// does detection bail?". Exit 0 when the image is recognized as playable, else 1.
 func runDiscInspect(url: URL, dump: Bool = false) -> Int32 {
     EngineLog.handler = { print($0) }
-    print("aetherctl disc-inspect: \(url.absoluteString)")
+    print(EngineLog.redacted("aetherctl disc-inspect: \(url.absoluteString)"))
     print("")
 
     let d = AetherEngine.inspectDisc(url: url, verbose: dump)
@@ -48,6 +48,9 @@ func runDiscInspect(url: URL, dump: Bool = false) -> Int32 {
             print("STREAM:      \(d.streamFiles.count) entries")
             for name in d.streamFiles.prefix(40) { print("  \(name)") }
             print("m2ts extents resolved: \(d.resolvedM2TSExtentCount)  total=\(bytesLabel(d.resolvedM2TSBytes))")
+            if d.cutPlayItems > 0 {
+                print("play items cut to in..out: \(d.cutPlayItems)  played=\(bytesLabel(d.playedM2TSBytes))")
+            }
             print("")
         }
     }

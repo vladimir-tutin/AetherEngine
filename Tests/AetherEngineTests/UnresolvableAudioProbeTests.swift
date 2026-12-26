@@ -87,7 +87,7 @@ struct UnresolvableAudioProbeTests {
     func ac4ChannelOpensEarly() throws {
         let ts = SyntheticTS.broadcast(accessUnits: 3000, audio: .ac4)
         #expect(ts.count > 5_000_000)
-        let reader = CountingReader(data: ts)
+        let reader = ProbeReachReader(data: ts)
         let demuxer = Demuxer()
         try demuxer.open(reader: reader, formatHint: "mpegts", profile: .playback, isLive: true)
         defer { demuxer.close() }
@@ -114,7 +114,7 @@ struct UnresolvableAudioProbeTests {
     }
 
     private func reach(_ ts: Data) throws -> Int {
-        let reader = CountingReader(data: ts)
+        let reader = ProbeReachReader(data: ts)
         let demuxer = Demuxer()
         try demuxer.open(reader: reader, formatHint: "mpegts", profile: .playback, isLive: true)
         defer { demuxer.close() }
@@ -125,7 +125,7 @@ struct UnresolvableAudioProbeTests {
 
 /// Counts how far into the source an open had to read. Disc probing is off because its sparse
 /// signature reads seek near the end, and the reach is the whole measurement here.
-private final class CountingReader: IOReader, @unchecked Sendable {
+final class ProbeReachReader: IOReader, @unchecked Sendable {
     private let data: Data
     private var position = 0
     private var furthest = 0
@@ -173,7 +173,7 @@ private final class CountingReader: IOReader, @unchecked Sendable {
 /// With `ac4` the PMT gains a private stream carrying the `AC-4` registration descriptor, which is
 /// the row `mpegts.c` matches to `AV_CODEC_ID_AC4`; the payload behind it is junk, since nothing in
 /// this build could decode a real one either.
-private enum SyntheticTS {
+enum SyntheticTS {
 
     static let videoPID: UInt16 = 0x0100
     static let pmtPID: UInt16 = 0x1000
@@ -216,18 +216,41 @@ private enum SyntheticTS {
 """
 
     static let audioPID: UInt16 = 0x0101
+    static let subtitlePID: UInt16 = 0x0102
+    static let dataPID: UInt16 = 0x0103
 
     /// What the PMT declares on the audio PID.
     enum AudioShape { case none, ac4 }
 
-    static func broadcast(accessUnits: Int, audio: AudioShape = .none) -> Data {
+    /// What the PMT declares on the subtitle PID. `.pgs` is a Blu-ray PGS track that never carries a
+    /// packet, the shape of a sparse track whose first cue lies past the probe.
+    enum SubtitleShape { case none, pgs }
+
+    /// What the PMT declares on the data PID. `.sparse` is a private stream with no descriptor (the
+    /// STPP captions of an ATSC 3.0 channel, AE#1087), one PES before the first picture and then one
+    /// every 20 s: `mpegts.c` can only call it `bin_data`, and the content sniff it asks for never
+    /// gets enough of its packets to finish. `.addedLater` is the same track arriving with a second PMT
+    /// version at access unit 300, its first PES at 400, as when captions start mid-broadcast.
+    enum DataShape { case none, sparse, addedLater }
+
+    static func broadcast(accessUnits: Int, audio: AudioShape = .none,
+                          subtitle: SubtitleShape = .none, data: DataShape = .none) -> Data {
         let au = Data(base64Encoded: h264Base64, options: .ignoreUnknownCharacters) ?? Data()
         var cc: [UInt16: UInt8] = [:]
         var out = Data()
         out.append(psi(pid: 0x0000, cc: &cc, section: patSection()))
-        out.append(psi(pid: pmtPID, cc: &cc, section: pmtSection(audio: audio)))
+        out.append(psi(pid: pmtPID, cc: &cc,
+                       section: pmtSection(audio: audio, subtitle: subtitle, data: data == .sparse ? .sparse : .none)))
+        let caption = Data(#"<?xml version="1.0" encoding="UTF-8"?><tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="0s" end="2s">.</p></div></body></tt>"#.utf8)
         for i in 0..<accessUnits {
             let pts = Int64(i) * frameTicks
+            if data == .addedLater, i == 300 {
+                out.append(psi(pid: pmtPID, cc: &cc,
+                               section: pmtSection(audio: audio, subtitle: subtitle, data: .sparse, version: 1)))
+            }
+            if (data == .sparse && i % 500 == 0) || (data == .addedLater && i >= 400 && (i - 400) % 500 == 0) {
+                out.append(pes(pid: dataPID, streamID: 0xBD, payload: caption, pts: pts, cc: &cc, bounded: true))
+            }
             out.append(pes(pid: videoPID, streamID: 0xE0, payload: au, pts: pts, cc: &cc))
             guard audio != .none else { continue }
             out.append(pes(pid: audioPID, streamID: 0xBD,
@@ -246,11 +269,18 @@ private enum SyntheticTS {
         return section(tableID: 0x00, body: body)
     }
 
-    private static func pmtSection(audio: AudioShape) -> Data {
+    private static func pmtSection(audio: AudioShape, subtitle: SubtitleShape, data: DataShape,
+                                   version: UInt8 = 0) -> Data {
         var body = Data([0x00, 0x01])
-        body.append(contentsOf: [0xC1, 0x00, 0x00])
+        body.append(contentsOf: [0xC1 | ((version & 0x1F) << 1), 0x00, 0x00])
         body.append(contentsOf: [UInt8(0xE0 | (videoPID >> 8)), UInt8(videoPID & 0xFF)])
-        body.append(contentsOf: [0xF0, 0x00])
+        if subtitle == .pgs {
+            // `mpegts.c` only reads the HDMV stream types under an `HDMV` program registration.
+            body.append(contentsOf: [0xF0, 0x06, 0x05, 0x04])
+            body.append(contentsOf: Array("HDMV".utf8))
+        } else {
+            body.append(contentsOf: [0xF0, 0x00])
+        }
         body.append(contentsOf: [0x1B, UInt8(0xE0 | (videoPID >> 8)), UInt8(videoPID & 0xFF),
                                  0xF0, 0x00])
         switch audio {
@@ -261,6 +291,13 @@ private enum SyntheticTS {
                                      0xF0, 0x06,
                                      0x05, 0x04])                 // registration_descriptor
             body.append(contentsOf: Array("AC-4".utf8))
+        }
+        if subtitle == .pgs {
+            body.append(contentsOf: [0x90, UInt8(0xE0 | (subtitlePID >> 8)), UInt8(subtitlePID & 0xFF),
+                                     0xF0, 0x00])
+        }
+        if data == .sparse {
+            body.append(contentsOf: [0x06, UInt8(0xE0 | (dataPID >> 8)), UInt8(dataPID & 0xFF), 0xF0, 0x00])
         }
         return section(tableID: 0x02, body: body)
     }
@@ -298,9 +335,14 @@ private enum SyntheticTS {
 
     /// PTS and DTS both present: the probe's analyze-duration accounting reads the dts span, so a
     /// stream with presentation timestamps alone never reaches the cap at all.
+    ///
+    /// `bounded` writes the real PES_packet_length. `mpegts.c` hands out a bounded PES as soon as its
+    /// last byte arrives; an unbounded one (length 0, legal for video only) waits for the next PES on
+    /// the same PID, which for a sparse track is the difference between now and 20 s later.
     private static func pes(pid: UInt16, streamID: UInt8, payload: Data, pts: Int64,
-                            cc: inout [UInt16: UInt8]) -> Data {
-        var header = Data([0x00, 0x00, 0x01, streamID, 0x00, 0x00])
+                            cc: inout [UInt16: UInt8], bounded: Bool = false) -> Data {
+        let length = bounded ? 3 + 10 + payload.count : 0
+        var header = Data([0x00, 0x00, 0x01, streamID, UInt8(length >> 8), UInt8(length & 0xFF)])
         header.append(contentsOf: [0x80, 0xC0, 0x0A])
         header.append(contentsOf: timestamp(pts, marker: 0x31))
         header.append(contentsOf: timestamp(pts, marker: 0x11))

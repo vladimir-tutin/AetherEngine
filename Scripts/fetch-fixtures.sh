@@ -18,8 +18,12 @@
 #   restart-witness-subs.mkv      - same as MKV with an embedded SRT track (pump tap)
 #   a53-captions.mp4              - H.264 with in-picture A/53 CEA-608 SEI (#131, #259)
 #   hev1-inband-xps.mp4           - HEVC with in-band VPS/SPS/PPS and an empty hvcC
+#   h264-inband-avcc.mkv          - H.264 with in-band SPS/PPS and a 7-byte avcC (#938)
 #   cue-axis-bframes.mkv/.mp4     - one HEVC B-pyramid stream in both containers (AE#561)
+#   long-first-gop-{aac,pcm}.mkv  - 11 s first GOP, then 2 s GOPs; passthrough and bridged audio
 #   bridge-eac3-51.mkv            - 5.1 PCM in MKV, drives the EAC3 audio bridge (AE#561 follow-up)
+#   audio-tail.mkv                - 6 s of video, 70 s of audio, interleaved by time (AE#962)
+#   letterbox239.mp4              - a 2.39 picture with black bars painted into 640x360 (Sodalite#118)
 #
 # Real-world DV / Atmos / multichannel sources have to come from your
 # own library. Drop those into ./Fixtures/user/ (also gitignored)
@@ -97,6 +101,40 @@ if [ ${#AV1_ENC[@]} -gt 0 ]; then
         "$FIXTURES_DIR/av1.mp4"
 else
     echo "→ av1.mp4 SKIPPED (no libaom-av1 and no libsvtav1 in this ffmpeg)"
+fi
+
+# The transcode route's witnesses: sources no AirPlay receiver is handed as they are, long enough
+# for three segments of the 4 s grid, each with a quiet audio track the transcoded video has to
+# stay interleaved with. testsrc2 prints its own frame counter, so a wrong frame is visible.
+TRANSCODE_AUDIO=(-f lavfi -i "sine=frequency=110:sample_rate=48000" -af "volume=-36dB")
+echo "→ transcode-vp9.webm (VP9 720p @ 24fps + Opus, 14 s)"
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=1280x720:rate=24" "${TRANSCODE_AUDIO[@]}" \
+    -t 14 -c:v libvpx-vp9 -crf 32 -b:v 0 -cpu-used 8 -g 240 -c:a libopus -b:a 64k \
+    "$FIXTURES_DIR/transcode-vp9.webm"
+echo "→ transcode-mpeg2i.ts (MPEG-2 576i25 top field first + MP2, 14 s)"
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=720x576:rate=50" "${TRANSCODE_AUDIO[@]}" \
+    -t 14 -vf "interlace=scan=tff,setsar=16/15" -c:v mpeg2video -b:v 4M -g 12 -bf 2 \
+    -flags +ilme+ildct -c:a mp2 -b:a 128k \
+    "$FIXTURES_DIR/transcode-mpeg2i.ts"
+if [ ${#AV1_ENC[@]} -gt 0 ]; then
+    echo "→ transcode-av1-hdr.mkv (AV1 10-bit BT.2020 / PQ 720p @ 24fps + Opus, 14 s)"
+    ffmpeg -hide_banner -loglevel error -y \
+        -f lavfi -i "testsrc2=size=1280x720:rate=24" "${TRANSCODE_AUDIO[@]}" \
+        -t 14 -vf "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc" \
+        "${AV1_ENC[@]}" -g 240 \
+        -c:a libopus -b:a 64k \
+        "$FIXTURES_DIR/transcode-av1-hdr.mkv"
+    echo "→ transcode-av1-hlg.mkv (AV1 10-bit BT.2020 / HLG 720p @ 24fps + Opus, 14 s)"
+    ffmpeg -hide_banner -loglevel error -y \
+        -f lavfi -i "testsrc2=size=1280x720:rate=24" "${TRANSCODE_AUDIO[@]}" \
+        -t 14 -vf "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc" \
+        "${AV1_ENC[@]}" -g 240 \
+        -c:a libopus -b:a 64k \
+        "$FIXTURES_DIR/transcode-av1-hlg.mkv"
+else
+    echo "→ transcode-av1-hdr.mkv, transcode-av1-hlg.mkv SKIPPED (no AV1 encoder in this ffmpeg)"
 fi
 
 # VP9 SDR 1080p
@@ -282,6 +320,35 @@ data[start:start + size] = replacement
 open(path, 'wb').write(bytes(data))
 PY
 
+# #938: the H.264 counterpart, an mkvmerge-style CodecPrivate with zero SPS and zero PPS
+# (`01 64 00 20 ff e0 00`), the parameter sets repeated in-band at every IDR. The freed bytes become
+# an EBML Void so no offset in the file moves.
+echo "→ h264-inband-avcc.mkv (H.264 with in-band SPS/PPS, 7-byte avcC)"
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i testsrc2=size=320x240:rate=25 -t 6 \
+    -c:v libx264 -profile:v high -level 3.2 -pix_fmt yuv420p -g 50 -bf 3 \
+    -x264-params repeat-headers=1 "$FIXTURES_DIR/h264-inband-avcc.mkv"
+python3 - "$FIXTURES_DIR/h264-inband-avcc.mkv" <<'PY'
+import sys
+
+path = sys.argv[1]
+data = bytearray(open(path, 'rb').read())
+i = data.find(b'\x63\xa2')                       # CodecPrivate
+while i >= 0:
+    sz = data[i + 2]
+    if sz & 0x80 and data[i + 3] == 1:          # 1-byte size, avcC v1
+        total = 3 + (sz & 0x7f)
+        new = b'\x63\xa2\x87' + bytes(data[i + 3:i + 7]) + b'\xff\xe0\x00'
+        pad = total - len(new)
+        assert pad >= 2, f'avcC too small to empty in place: {total}'
+        data[i:i + total] = new + b'\xec' + bytes([0x80 | (pad - 2)]) + bytes(pad - 2)
+        break
+    i = data.find(b'\x63\xa2', i + 1)
+else:
+    sys.exit('no avcC CodecPrivate found')
+open(path, 'wb').write(bytes(data))
+PY
+
 # AE#561: one HEVC elementary stream in both containers, so the only difference between the two
 # files is what their index entries are stamped on. A Matroska Cue stores a presentation time, a
 # mov/mp4 sample table stores decode times, and the keyframe-aligned plan's boundaries ARE those
@@ -369,6 +436,42 @@ ffmpeg -hide_banner -loglevel error -y -copyts -i "$OFFSET_TS" -c copy \
     -f hls -hls_time 6 -hls_list_size 0 -hls_playlist_type vod \
     -hls_segment_filename "$FIXTURES_DIR/user/hls-hevc-vod-offset/seg%03d.ts" \
     "$FIXTURES_DIR/user/hls-hevc-vod-offset/media.m3u8"
+
+# A sequential origin's playlist is cut on video keyframes. A first GOP far longer than the 4 s stride
+# is the shape a remote MKV had (11.3 s). Served forward-only its Cues are never read, so the plan is
+# the uniform stride and audio reaches every boundary long before a keyframe does. One clip per audio
+# path: AAC is passed through, stereo PCM goes through the FLAC bridge (the reporter's Vorbis did).
+for AUDIO in aac pcm; do
+    CODEC=aac; [ "$AUDIO" = pcm ] && CODEC=pcm_s16le
+    echo "→ long-first-gop-$AUDIO.mkv (keyframes at 0, 11, 13, 15 ... s, 30 s)"
+    ffmpeg -hide_banner -loglevel error -y \
+        -f lavfi -i "testsrc2=size=320x180:rate=24" \
+        -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 30 \
+        -c:v libx264 -preset veryfast -pix_fmt yuv420p -b:v 200k -bf 0 \
+        -g 1000 -sc_threshold 0 -force_key_frames "0,11,13,15,17,19,21,23,25,27,29" \
+        -c:a "$CODEC" -ac 2 -f matroska "$FIXTURES_DIR/long-first-gop-$AUDIO.mkv"
+done
+
+# AE#962: audio that outlasts the video by more than the 60 s an index may stop short of the
+# duration, so the plan is the uniform stride and the audio-only tail is cut into 4 s segments.
+# Remuxed with `-max_interleave_delta 0` so the file is interleaved strictly by time; the encoder's
+# own output parks the last GOP next to much later audio, which is a different shape.
+echo "→ audio-tail.mkv (video 0-6 s, audio 0-70 s)"
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=320x180:rate=24:duration=6" \
+    -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=70" \
+    -map 0:v -map 1:a -c:v libx264 -preset veryfast -pix_fmt yuv420p -b:v 200k \
+    -g 48 -sc_threshold 0 -c:a aac -ac 2 -f matroska "$FIXTURES_DIR/audio-tail-raw.mkv"
+ffmpeg -hide_banner -loglevel error -y -i "$FIXTURES_DIR/audio-tail-raw.mkv" -c copy \
+    -max_interleave_delta 0 "$FIXTURES_DIR/audio-tail.mkv"
+rm -f "$FIXTURES_DIR/audio-tail-raw.mkv"
+
+# A 2.39 picture painted into a 16:9 raster, the shape PictureAreaScanner exists for.
+echo "→ letterbox239.mp4 (2.39 picture letterboxed into 640x360, keyframe every second)"
+ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i "testsrc2=size=640x268:rate=24" \
+    -t 10 -vf "pad=640:360:0:46:black" -c:v libx264 -preset veryfast -pix_fmt yuv420p \
+    -g 24 -sc_threshold 0 "$FIXTURES_DIR/letterbox239.mp4"
 
 echo ""
 echo "Done. Try:"
