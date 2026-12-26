@@ -507,7 +507,8 @@ final class AudioDecoder: @unchecked Sendable {
     // MARK: - Format Description
 
     private func createFormatDescription() throws {
-        guard let desc = Self.makeFormatDescription(sampleRate: sampleRate, channels: channels) else {
+        guard let desc = Self.makeFormatDescription(
+            sampleRate: sampleRate, channels: channels, layoutTag: wideBed?.channelLayoutTag) else {
             throw AudioDecoderError.formatDescriptionFailed
         }
         audioFormatDescription = desc
@@ -518,7 +519,10 @@ final class AudioDecoder: @unchecked Sendable {
     /// folded to stereo) with the identical ASBD/layout rules the source description uses.
     static func makeFormatDescription(
         sampleRate: Int32,
-        channels: Int32
+        channels: Int32,
+        // Upstream's wide-bed (7.1.4-style) layout tag for the SOURCE description. A DSP-mixed
+        // width passes nil: the mix is no longer that bed, so the per-count default applies.
+        layoutTag explicitLayoutTag: AudioChannelLayoutTag? = nil
     ) -> CMAudioFormatDescription? {
         guard sampleRate > 0, channels > 0 else { return nil }
         var asbd = AudioStreamBasicDescription(
@@ -533,7 +537,7 @@ final class AudioDecoder: @unchecked Sendable {
             mReserved: 0
         )
 
-        let layoutTag = wideBed?.channelLayoutTag ?? audioChannelLayoutTag(for: channels)
+        let layoutTag = explicitLayoutTag ?? audioChannelLayoutTag(for: channels)
         var layout = AudioChannelLayout(
             mChannelLayoutTag: layoutTag,
             mChannelBitmap: [],

@@ -7451,7 +7451,8 @@ public final class AetherEngine: ObservableObject {
                 VideoRoutingPolicy.softwarePathCannotRepresent(
                     codecID: detectedCodecID,
                     dvProfile: $0.profile,
-                    dvBlCompatID: $0.blCompatID
+                    dvBlCompatID: $0.blCompatID,
+                    opensProfile5: HEVCDolbyVision.opensProfile5(stream: vStream)
                 )
             } ?? false
             if cannotRepresent {

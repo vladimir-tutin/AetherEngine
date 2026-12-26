@@ -179,12 +179,13 @@ final class AudioPlaybackHost {
     /// `seekQueue`. The demux loop must not read behind it (see `SeekWindowTransport`).
     nonisolated(unsafe) private var _repositionPending = false
     nonisolated private var repositionPending: Bool {
-        get { flagsLock.lock(); defer { flagsLock.unlock() }; return _repositionPending }
+        // 7.86 merge: upstream folded the host's flagsLock/demuxCondition into `transport`.
+        get { transport.lock.lock(); defer { transport.lock.unlock() }; return _repositionPending }
         set {
-            flagsLock.lock(); _repositionPending = newValue; flagsLock.unlock()
-            demuxCondition.lock()
-            demuxCondition.broadcast()
-            demuxCondition.unlock()
+            transport.lock.lock(); _repositionPending = newValue; transport.lock.unlock()
+            transport.condition.lock()
+            transport.condition.broadcast()
+            transport.condition.unlock()
         }
     }
 
