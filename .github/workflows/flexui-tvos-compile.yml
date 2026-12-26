@@ -19,7 +19,7 @@ jobs:
     # VTRegisterSupplementalVideoDecoderIfAvailable behind `#available(tvOS 26.2, ...)`; on an older
     # SDK that symbol is macOS-only and the guard itself fails to compile. Codemagic uses
     # `xcode: latest`, so matching that here is also what keeps this check representative.
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +27,9 @@ jobs:
       - name: Select newest Xcode
         run: |
           ls /Applications | grep -i '^Xcode' || true
-          newest=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          # Codemagic's `xcode: latest` was 27.2 on 2026-12-26; match it when the image has it.
+          newest=/Applications/Xcode_27.2.app
+          [ -d "$newest" ] || newest=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
           echo "Selecting $newest"
           sudo xcode-select -s "$newest/Contents/Developer"
 
@@ -64,14 +66,16 @@ jobs:
   # Same compile gate for iOS: FlexUI's iPad app is taking this engine as its direct-play player,
   # and the iOS side has its own platform branches (audio session, PiP, background keepalive).
   ios-build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Select newest Xcode
         run: |
-          newest=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          # Codemagic's `xcode: latest` was 27.2 on 2026-12-26; match it when the image has it.
+          newest=/Applications/Xcode_27.2.app
+          [ -d "$newest" ] || newest=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
           echo "Selecting $newest"
           sudo xcode-select -s "$newest/Contents/Developer"
 
@@ -164,3 +168,29 @@ jobs:
           bash Scripts/test-software-packet-read-ahead.sh
           bash Scripts/test-software-read-admission.sh
           bash Scripts/test-software-stored-packet.sh
+
+  # Upstream's integration tier (tests that need an engine, player or loopback origin), all
+  # traits, at upstream's narrow width. Steps mirror ci.yml `test-macos-integration`.
+  swift-test-integration-xcode27:
+    name: swift test (upstream integration tier, Xcode 27)
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Check the tier split
+        run: python3 Scripts/test-tiers.py check
+
+      - name: swift build --build-tests (all traits)
+        run: swift build --enable-all-traits --build-tests
+
+      - name: swift test (all traits, integration tier)
+        run: >-
+          Scripts/ci-hang-watchdog.sh 25 swift test --enable-all-traits --skip-build
+          --filter "$(python3 Scripts/test-tiers.py filter)"
+          --experimental-maximum-parallelization-width 4
