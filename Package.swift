@@ -152,3 +152,30 @@ let package = Package(
         ),
     ]
 )
+
+// FlexUI fork only. Upstream's test files need the Xcode 27 toolchain, and GitHub's hosted runners
+// stop at Xcode 26.6 (Swift 6.2.4), where about a dozen upstream test files do not compile. With
+// FLEXUI_FORK_TESTS_ONLY=1 the test targets collapse to the files the fork adds or changes, so the
+// logic behind the FlexUI changes is still tested on the free runners. Unset, nothing changes.
+if Context.environment["FLEXUI_FORK_TESTS_ONLY"] == "1" {
+    package.targets.removeAll { $0.isTest }
+    package.targets.append(
+        .testTarget(
+            name: "AetherEngineTests",
+            dependencies: ["AetherEngine"],
+            path: "Tests/AetherEngineTests",
+            sources: [
+                "AudioDSPDiagnosticsTests.swift",
+                "AudioDSPStereoPolicyTests.swift",
+                "DecodedFrameBudgetPolicyTests.swift",
+                "LoadOptionsTests.swift",
+                "SWClockArmPolicyTests.swift",
+                "SWDemuxReadGateTests.swift",
+                "SWStarvationHoldPolicyTests.swift",
+                "SeekRepositionReadHoldTests.swift",
+                "SourceBufferPolicyTests.swift",
+                "SourceThroughputMeterTests.swift",
+            ]
+        )
+    )
+}

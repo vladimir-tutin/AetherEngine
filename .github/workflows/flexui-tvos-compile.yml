@@ -102,6 +102,10 @@ jobs:
     name: swift test (macOS)
     runs-on: macos-15
     timeout-minutes: 30
+    # 7.86.0 merge: upstream's own test files need Xcode 27, which hosted runners do not have.
+    # Package.swift reads this and builds only the fork's test files (see its last block).
+    env:
+      FLEXUI_FORK_TESTS_ONLY: "1"
     steps:
       - uses: actions/checkout@v4
 
