@@ -63,6 +63,46 @@ jobs:
           fi
           exit $status
 
+  # FlexUI's shipping builds use Xcode 26.3, NOT 27: an app built with the tvOS 27 SDK refuses to
+  # launch without the UIScene life cycle, which FlexUI's Expo/React Native version does not have
+  # (dev build tvos-dev-20261226-aether-7860-b died at launch on tvOS 27.2.1, 2026-12-26). This is
+  # the compile gate that matches what ships. Mirrors upstream's xcode26-compat.yml.
+  tvos-build-xcode26:
+    name: tvos-build (Xcode 26.3, what FlexUI ships with)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26.3
+        run: |
+          ls /Applications | grep -i '^Xcode' || true
+          xcode=$(ls -d /Applications/Xcode_26.3*.app | sort | tail -n 1)
+          echo "Selecting $xcode"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i appletv || true
+
+      - name: Build AetherEngine for tvOS
+        run: |
+          set +e
+          xcodebuild build \
+            -scheme AetherEngine \
+            -destination 'generic/platform=tvOS' \
+            -derivedDataPath .build/xcode26-tvos \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO > build.log 2>&1
+          status=$?
+          echo "::group::Diagnostics"
+          grep -nE "error:" build.log | head -60 || true
+          echo "::endgroup::"
+          if [ $status -ne 0 ]; then
+            echo "::group::Tail"
+            tail -120 build.log
+            echo "::endgroup::"
+          fi
+          exit $status
+
   # Same compile gate for iOS: FlexUI's iPad app is taking this engine as its direct-play player,
   # and the iOS side has its own platform branches (audio session, PiP, background keepalive).
   ios-build:
