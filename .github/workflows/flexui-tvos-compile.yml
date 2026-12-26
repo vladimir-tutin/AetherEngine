@@ -131,3 +131,36 @@ jobs:
 
       - name: swift test
         run: swift test
+
+  # Upstream's WHOLE gate tier (every test file, not just the fork's ten) on GitHub's hosted
+  # `xcode-27` image, the same runner label upstream's own ci.yml uses. Free for a public fork, so
+  # the full suite no longer needs a billed Codemagic machine. Steps mirror ci.yml `test-macos`.
+  swift-test-full-xcode27:
+    name: swift test (full upstream suite, Xcode 27)
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Check the tier split
+        run: python3 Scripts/test-tiers.py check
+
+      - name: swift build --build-tests
+        run: swift build --build-tests
+
+      - name: swift test (gate tier)
+        run: Scripts/ci-hang-watchdog.sh 15 swift test --skip-build --skip "$(python3 Scripts/test-tiers.py filter)"
+
+      - name: Software VOD packet-cache regressions
+        run: |
+          bash Scripts/test-software-packet-coverage.sh
+          bash Scripts/test-software-video-packet-coverage.sh
+          bash Scripts/test-software-packet-disk-fifo.sh
+          bash Scripts/test-software-packet-read-ahead.sh
+          bash Scripts/test-software-read-admission.sh
+          bash Scripts/test-software-stored-packet.sh
