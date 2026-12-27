@@ -422,12 +422,29 @@ struct PerFrameBenchmark {
             zeros = byte == 0 ? zeros + 1 : 0
         }
         rbsp.removeAll()
-        let nals: [[UInt8]] = [[35 << 1, 1, 0x50], sei]
-            + (0 ..< 4).map { i in [19 << 1, 1] + (0 ..< sliceBytes / 4).map { UInt8(0x11 &+ UInt8(truncatingIfNeeded: $0 &* 7 &+ i)) | 1 } }
-        return nals.flatMap { nal in
-            [UInt8(nal.count >> 24 & 0xFF), UInt8(nal.count >> 16 & 0xFF), UInt8(nal.count >> 8 & 0xFF),
-             UInt8(nal.count & 0xFF)] + nal
+        // FlexUI: written as typed statements. The single-expression form (nested map closures,
+        // then a flatMap building the length prefix inline) is rejected by Xcode 26.4's Swift
+        // with "unable to type-check this expression in reasonable time". Same bytes out.
+        var nals: [[UInt8]] = [[35 << 1, 1, 0x50], sei]
+        for i in 0 ..< 4 {
+            var slice: [UInt8] = [19 << 1, 1]
+            for j in 0 ..< sliceBytes / 4 {
+                let mixed: Int = j &* 7 &+ i
+                let value: UInt8 = 0x11 &+ UInt8(truncatingIfNeeded: mixed)
+                slice.append(value | 1)
+            }
+            nals.append(slice)
         }
+        var packet: [UInt8] = []
+        for nal in nals {
+            let count: Int = nal.count
+            packet.append(UInt8((count >> 24) & 0xFF))
+            packet.append(UInt8((count >> 16) & 0xFF))
+            packet.append(UInt8((count >> 8) & 0xFF))
+            packet.append(UInt8(count & 0xFF))
+            packet.append(contentsOf: nal)
+        }
+        return packet
     }
 
     private static func deviceName() -> String {
